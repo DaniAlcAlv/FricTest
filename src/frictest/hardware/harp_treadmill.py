@@ -10,6 +10,7 @@ from importlib.resources import files
 from typing import Self
 
 import numpy as np
+from harp.device import core
 from harp.device.schema import create_device_module
 from harp.serial import open_device
 
@@ -117,7 +118,25 @@ class HarpTreadmill:
             time.sleep(0.01)
         v = np.array(vals)
         railed = np.all(v <= _INT16_RAIL[0]) or np.all(v >= _INT16_RAIL[1])
-        return not railed and v.std() >= self._cfg.torque_min_std_raw
+        return bool(not railed and v.std() >= self._cfg.torque_min_std_raw)
+
+    def info(self) -> dict:
+        """Board identification from the Harp core registers (read-only)."""
+        regs = {
+            "device_name": core.DeviceName, "who_am_i": core.WhoAmI, "serial_number": core.SerialNumber,
+            "hardware_version_high": core.HardwareVersionHigh, "hardware_version_low": core.HardwareVersionLow,
+            "assembly_version": core.AssemblyVersion,
+            "firmware_version_high": core.FirmwareVersionHigh, "firmware_version_low": core.FirmwareVersionLow,
+            "core_version_high": core.CoreVersionHigh, "core_version_low": core.CoreVersionLow,
+        }
+        out = {"port": self.port, "torque_sensor": self.has_torque}
+        for name, reg in regs.items():
+            try:
+                val = self._dev.read(reg).payload
+                out[name] = val if isinstance(val, str) else int(val)
+            except Exception as exc:   # identification must never abort a run
+                out[name] = f"unavailable ({exc})"
+        return out
 
     def read_sample(self) -> Sample:
         enc = self._read(treadmill.Encoder) & 0xFFFFFFFF  # S32 -> raw uint32 ticks

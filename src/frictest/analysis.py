@@ -35,6 +35,7 @@ def analyze(trial: Trial, cfg: Config) -> TrialResult:
     tq = trial.torque_raw
     spin_m, spin_s = _mean_std(None if tq is None else tq[:stop])
     rest_m, rest_s = _mean_std(None if tq is None else tq[stop:])
+    brake_m, brake_s = _mean_std(trial.brake_current_raw)
     return TrialResult(
         index=trial.index,
         slope_rev_s2=float(slope),
@@ -45,6 +46,8 @@ def analyze(trial: Trial, cfg: Config) -> TrialResult:
         torque_spin_std_raw=spin_s,
         torque_rest_mean_raw=rest_m,
         torque_rest_std_raw=rest_s,
+        brake_current_mean_raw=brake_m,
+        brake_current_std_raw=brake_s,
     )
 
 
@@ -68,4 +71,6 @@ def summarize(results: list[TrialResult]) -> dict[str, float]:
         "torque_rest_mean_raw": float(df["torque_rest_mean_raw"].mean()),
         "torque_rest_std_raw": float(df["torque_rest_std_raw"].mean()),
         "torque_rest_drift_per_trial": trend(df["torque_rest_mean_raw"]),
+        "brake_current_mean_raw": float(df["brake_current_mean_raw"].mean()),
+        "brake_current_std_raw": float(df["brake_current_std_raw"].mean()),
     }

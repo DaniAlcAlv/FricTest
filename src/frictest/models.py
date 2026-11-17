@@ -38,3 +38,5 @@ class TrialResult:
     torque_spin_std_raw: float
     torque_rest_mean_raw: float
     torque_rest_std_raw: float
+    brake_current_mean_raw: float
+    brake_current_std_raw: float

@@ -33,6 +33,9 @@ class SimulatedWheel:
     def __exit__(self, *args: object) -> None:
         pass
 
+    def info(self) -> dict:
+        return {"device_name": "SimulatedWheel", "torque_sensor": self.has_torque}
+
     def push(self) -> None:
         self._advance()
         self._v = self.push_speed

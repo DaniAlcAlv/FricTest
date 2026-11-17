@@ -15,17 +15,21 @@ from .models import Trial, TrialResult
 class Store(Protocol):
     dir: Path
 
+    def save_session(self, meta: dict) -> None: ...
     def save_config(self, cfg: Config) -> None: ...
     def save_trial(self, trial: Trial) -> None: ...
     def save_results(self, results: list[TrialResult], summary: dict) -> None: ...
 
 
 class CsvStore:
-    """One timestamped folder per session: config.json, trial_N.csv, results.csv, summary.csv."""
+    """One timestamped folder per session: session.json, config.json, trial_N.csv, results.csv, summary.csv."""
 
     def __init__(self, root: str | Path):
         self.dir = Path(root) / datetime.now().strftime("%Y%m%d_%H%M%S")
         self.dir.mkdir(parents=True, exist_ok=True)
+
+    def save_session(self, meta: dict) -> None:
+        (self.dir / "session.json").write_text(json.dumps(meta, indent=2, default=str))
 
     def save_config(self, cfg: Config) -> None:
         (self.dir / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))

@@ -40,6 +40,7 @@ def print_summary(s: dict) -> None:
         print(f"Torque spin (raw):     {s['torque_spin_mean_raw']:.1f} +/- {s['torque_spin_std_raw']:.1f}")
         print(f"Torque rest (raw):     {s['torque_rest_mean_raw']:.1f} +/- {s['torque_rest_std_raw']:.1f}  "
               f"(drift {s['torque_rest_drift_per_trial']:+.2f}/trial)")
+    print(f"Brake current (raw):   {s['brake_current_mean_raw']:.1f} +/- {s['brake_current_std_raw']:.1f}")
 
 
 def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,

@@ -1,5 +1,9 @@
 """Command-line entry point: wires hardware, acquisition, analysis, storage, report."""
 import argparse
+import platform
+import socket
+from datetime import datetime
+from importlib.metadata import version
 import threading
 from dataclasses import replace
 
@@ -12,6 +16,13 @@ from .storage import CsvStore
 
 def run(cfg, sensor, store, show_plot=True, on_ready=None):
     store.save_config(cfg)
+    store.save_session({
+        "computer": socket.gethostname(),
+        "os": platform.platform(),
+        "started": datetime.now().isoformat(timespec="seconds"),
+        "frictest_version": version("frictest"),
+        "board": sensor.info(),
+    })
     trials, results = [], []
     for i in range(1, cfg.n_trials + 1):
         print(f"\nTrial {i}/{cfg.n_trials}: push the wheel once (after the beep) and let it coast to a stop.")
