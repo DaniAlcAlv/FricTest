@@ -13,7 +13,7 @@ class Config:
     torque_probe_samples: int = 50        # readings used to detect a plugged-in torque sensor
     torque_min_std_raw: float = 0.5       # a connected sensor shows at least this much noise
     # Acquisition
-    n_trials: int = 5
+    n_trials: int = 3
     sample_rate_hz: float = 100.0
     start_threshold_rev_s: float = 0.5   # speed that counts as "wheel was pushed"
     stop_hold_s: float = 1.0             # wheel counts as stopped if it moved

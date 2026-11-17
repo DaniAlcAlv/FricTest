@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 
 from .analysis import velocity
 from .config import Config
@@ -49,8 +50,11 @@ def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,
         ax_v.plot(t, v, label=f"trial {tr.index}")
     ax_v.set(xlabel="time (s)", ylabel="speed (rev/s)", title="Velocity decay")
     ax_v.legend()
-    ax_s.plot([r.index for r in results], [r.slope_rev_s2 for r in results], "o-")
-    ax_s.set(xlabel="trial", ylabel="slope (rev/s^2)", title="Slope per trial")
+    decel = [abs(r.slope_rev_s2) for r in results]
+    ax_s.plot([r.index for r in results], decel, "o-")
+    ax_s.set(xlabel="trial", ylabel="|slope| (rev/s^2)", title="Deceleration per trial")
+    ax_s.xaxis.set_major_locator(MaxNLocator(integer=True))
+    ax_s.set_ylim(0, max(decel) * 1.1)   # from 0, so trial-to-trial changes are shown in proportion
     fig.tight_layout()
     if save_to:
         fig.savefig(save_to, dpi=120)
