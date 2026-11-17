@@ -11,8 +11,7 @@ NAN = float("nan")
 def velocity(trial: Trial, cfg: Config) -> tuple[np.ndarray, np.ndarray]:
     """Return (t, v) in s and rev/s: wrap-safe, speed averaged over smooth_window_s."""
     pos_rev = np.concatenate([[0], np.cumsum(tick_delta(trial.encoder[:-1], trial.encoder[1:]))]) / cfg.ticks_per_rev
-    n = max(1, round(cfg.smooth_window_s * cfg.sample_rate_hz))
-    lo = np.clip(np.arange(len(pos_rev)) - n, 0, None)
+    lo = np.searchsorted(trial.t, trial.t - cfg.smooth_window_s)   # sample ~smooth_window_s earlier
     dt = trial.t - trial.t[lo]
     v = np.abs(pos_rev - pos_rev[lo]) / np.where(dt > 0, dt, np.inf)   # 0 where dt == 0
     return trial.t, v

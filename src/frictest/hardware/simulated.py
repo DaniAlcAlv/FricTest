@@ -48,6 +48,7 @@ class SimulatedWheel:
             self._pos += self._v * h
 
     def read_sample(self) -> Sample:
+        time.sleep(0.001)   # mimic the board's serial round-trip, which sets the real sample rate
         self._advance()
         ticks = self._pos * self.ticks_per_rev
         if self.noise_ticks:

@@ -7,7 +7,7 @@ from frictest.hardware import SimulatedWheel
 
 
 def test_simulated_trial_end_to_end():
-    cfg = Config(sample_rate_hz=200, stop_hold_s=0.3)
+    cfg = Config(stop_hold_s=0.3)
     wheel = SimulatedWheel(coulomb=0.5, viscous=0.0, push_speed=1.0)
     threading.Timer(0.2, wheel.push).start()
     trial = record_trial(wheel, cfg, 1)
@@ -21,7 +21,7 @@ def test_no_torque_sensor_stores_none(tmp_path):
     import pandas as pd
 
     from frictest.storage import CsvStore
-    cfg = Config(sample_rate_hz=200, stop_hold_s=0.3)
+    cfg = Config(stop_hold_s=0.3)
     wheel = SimulatedWheel(coulomb=0.5, viscous=0.0, push_speed=1.0, has_torque=False)
     threading.Timer(0.2, wheel.push).start()
     trial = record_trial(wheel, cfg, 1)

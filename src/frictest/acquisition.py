@@ -1,7 +1,5 @@
 """Record one coast-down trial: wait for a push, record until the wheel stops,
 then keep recording post_stop_s with the wheel at rest."""
-import time
-
 import numpy as np
 
 from .config import Config
@@ -28,11 +26,10 @@ def _stop_index(samples: list[Sample], cfg: Config) -> int | None:
     return i if abs(tick_delta(samples[i].encoder, last.encoder)) <= cfg.stop_max_ticks else None
 
 
-def _wait_for_push(sensor: WheelSensor, cfg: Config, period: float) -> Sample:
+def _wait_for_push(sensor: WheelSensor, cfg: Config) -> Sample:
     prev = sensor.read_sample()
     t0 = prev.t
     while True:
-        time.sleep(period)
         cur = sensor.read_sample()
         speed = abs(tick_delta(prev.encoder, cur.encoder)) / cfg.ticks_per_rev / max(cur.t - prev.t, 1e-9)
         if speed >= cfg.start_threshold_rev_s:
@@ -43,8 +40,7 @@ def _wait_for_push(sensor: WheelSensor, cfg: Config, period: float) -> Sample:
 
 
 def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
-    period = 1.0 / cfg.sample_rate_hz
-    samples = [_wait_for_push(sensor, cfg, period)]
+    samples = [_wait_for_push(sensor, cfg)]
     print("Push detected, recording until the wheel stops...")
     last_print = 0.0
     stop = None
@@ -56,14 +52,12 @@ def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
             last_print = elapsed
             rev = tick_delta(samples[0].encoder, samples[-1].encoder) / cfg.ticks_per_rev
             print(f"\r  {elapsed:5.1f} s  {rev:7.2f} rev", end="", flush=True)
-        time.sleep(period)
         samples.append(sensor.read_sample())
         stop = _stop_index(samples, cfg)
     print()
 
     # Keep recording until post_stop_s of rest after the stop (part is already in the stop window).
     while samples[-1].t - samples[stop].t < cfg.post_stop_s:
-        time.sleep(period)
         samples.append(sensor.read_sample())
 
     t = np.array([s.t for s in samples])
