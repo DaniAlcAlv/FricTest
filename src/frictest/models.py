@@ -4,25 +4,30 @@ from dataclasses import dataclass
 import numpy as np
 
 
+def tick_delta(a, b):
+    """Wrap-safe encoder difference b - a for uint32 ticks (scalars or arrays)."""
+    return (np.asarray(b, np.int64) - np.asarray(a, np.int64) + 2**31) % 2**32 - 2**31
+
+
 @dataclass(frozen=True)
 class Sample:
-    t: float            # seconds, monotonic
-    encoder: int        # raw encoder ticks (uint32)
+    t: float                # seconds, monotonic
+    encoder: int            # raw encoder ticks (uint32)
     torque_raw: int | None  # raw torque sensor (int16); None if no sensor
 
 
 @dataclass
 class Trial:
     index: int
-    t: np.ndarray          # s, starting at 0
-    encoder: np.ndarray    # raw ticks, uint32
-    torque_raw: np.ndarray | None    # int16; None if no torque sensor
+    t: np.ndarray                  # s, starting at 0
+    encoder: np.ndarray            # raw ticks, uint32
+    torque_raw: np.ndarray | None  # int16; None if no torque sensor
 
 
 @dataclass(frozen=True)
 class TrialResult:
     index: int
-    slope_rev_s2: float        # linear fit of velocity vs time (negative = decelerating)
+    slope_rev_s2: float  # linear fit of velocity vs time (negative = decelerating)
     r2_linear: float
     peak_velocity_rev_s: float
     duration_s: float

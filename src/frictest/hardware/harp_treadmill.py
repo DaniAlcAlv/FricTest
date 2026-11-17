@@ -61,8 +61,11 @@ class HarpTreadmill:
             self._dev.close()
             self._dev = None
 
+    def _read(self, register) -> int:
+        return int(self._dev.read(register).payload)
+
     def _brake_current(self) -> int:
-        return int(self._dev.read(treadmill.TorqueLoadCurrent).payload)
+        return self._read(treadmill.TorqueLoadCurrent)
 
     def check_brake_off(self) -> None:
         """Verify the brake is not driven by reading the load current (no writes).
@@ -90,13 +93,13 @@ class HarpTreadmill:
         """A plugged-in sensor is noisy and off the rails; a floating/absent one is not."""
         vals = []
         for _ in range(self._cfg.torque_probe_samples):
-            vals.append(int(self._dev.read(treadmill.Torque).payload))
+            vals.append(self._read(treadmill.Torque))
             time.sleep(0.01)
         v = np.array(vals)
-        railed = bool(np.all(v <= _INT16_RAIL[0]) or np.all(v >= _INT16_RAIL[1]))
-        return (not railed) and float(v.std()) >= self._cfg.torque_min_std_raw
+        railed = np.all(v <= _INT16_RAIL[0]) or np.all(v >= _INT16_RAIL[1])
+        return not railed and v.std() >= self._cfg.torque_min_std_raw
 
     def read_sample(self) -> Sample:
-        enc = int(self._dev.read(treadmill.Encoder).payload) & 0xFFFFFFFF  # S32 -> raw uint32 ticks
-        torque = int(self._dev.read(treadmill.Torque).payload) if self.has_torque else None
+        enc = self._read(treadmill.Encoder) & 0xFFFFFFFF  # S32 -> raw uint32 ticks
+        torque = self._read(treadmill.Torque) if self.has_torque else None
         return Sample(time.perf_counter(), enc, torque)

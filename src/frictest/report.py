@@ -1,4 +1,5 @@
 """Presentation: console summary and plots."""
+import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -20,7 +21,7 @@ def print_summary(s: dict) -> None:
     print(f"Slope mean +/- SD:     {s['slope_mean_rev_s2']:+.4f} +/- {s['slope_std_rev_s2']:.4f} rev/s^2 "
           f"(CV {s['slope_cv_pct']:.1f}%)")
     print(f"Slope trend / trial:   {s['slope_trend_per_trial']:+.5f} rev/s^2")
-    if s["torque_mean_raw"] != s["torque_mean_raw"]:   # NaN
+    if math.isnan(s["torque_mean_raw"]):
         print("Torque:                n/a (no torque sensor)")
     else:
         print(f"Torque mean (raw):     {s['torque_mean_raw']:.1f}  (drift {s['torque_drift_per_trial']:+.2f}/trial)")
