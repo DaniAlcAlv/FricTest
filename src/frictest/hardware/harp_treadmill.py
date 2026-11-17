@@ -5,6 +5,7 @@ register map is never hand-maintained here. Refresh it from upstream when the
 firmware changes.
 """
 import time
+from collections.abc import Callable
 from importlib.resources import files
 from typing import Self
 
@@ -24,11 +25,21 @@ class BrakeActiveError(RuntimeError):
     pass
 
 
-class HarpTreadmill:
-    """`torque`: True/False to force, None to auto-detect a plugged-in sensor."""
+def ask_permission(question: str) -> bool:
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
-    def __init__(self, cfg: Config, torque: bool | None = None):
+
+class HarpTreadmill:
+    """Read-only by default: the only possible register write is zeroing the brake
+    setpoint, and only after `confirm` grants permission.
+
+    `torque`: True/False to force, None to auto-detect a plugged-in sensor.
+    """
+
+    def __init__(self, cfg: Config, torque: bool | None = None,
+                 confirm: Callable[[str], bool] = ask_permission):
         self._cfg = cfg
+        self._confirm = confirm
         self._forced_torque = torque
         self._dev = None
         self.has_torque = bool(torque)
@@ -37,7 +48,7 @@ class HarpTreadmill:
         # Passing the module makes Harp verify the board's WhoAmI against device.yml.
         self._dev = open_device(treadmill, port=self._cfg.port)
         try:
-            self.ensure_brake_off()
+            self.check_brake_off()
             self.has_torque = (self._detect_torque() if self._forced_torque is None
                                else self._forced_torque)
         except Exception:
@@ -47,26 +58,33 @@ class HarpTreadmill:
 
     def __exit__(self, *args: object) -> None:
         if self._dev is not None:
-            try:
-                self._dev.write(treadmill.BrakeCurrentSetPoint, 0)
-            finally:
-                self._dev.close()
-                self._dev = None
+            self._dev.close()
+            self._dev = None
 
-    def ensure_brake_off(self) -> None:
-        """Zero the brake setpoint and verify no current flows in the load.
+    def _brake_current(self) -> int:
+        return int(self._dev.read(treadmill.TorqueLoadCurrent).payload)
 
-        This cannot prove the brake is physically disconnected, only that it is
-        not being driven. The setpoint is write-only, so the measured load
-        current is the check.
+    def check_brake_off(self) -> None:
+        """Verify the brake is not driven by reading the load current (no writes).
+
+        Only if current is flowing do we offer to zero the (write-only) setpoint,
+        and only with the user's permission. This cannot prove the brake is
+        physically disconnected, only that it is not being driven.
         """
-        self._dev.write(treadmill.BrakeCurrentSetPoint, 0)
-        time.sleep(0.05)
-        current = int(self._dev.read(treadmill.TorqueLoadCurrent).payload)
-        if abs(current) > self._cfg.brake_current_tolerance_raw:
-            raise BrakeActiveError(
-                f"Brake load current is {current} with a zero setpoint; "
-                "the brake appears active. Disconnect it before measuring friction.")
+        tol = self._cfg.brake_current_tolerance_raw
+        current = self._brake_current()
+        if abs(current) <= tol:
+            return
+        if self._confirm(f"Brake load current is {current} (tolerance {tol}), so the brake appears "
+                         "active. Write 0 to BrakeCurrentSetPoint to switch it off?"):
+            self._dev.write(treadmill.BrakeCurrentSetPoint, 0)
+            time.sleep(0.05)
+            current = self._brake_current()
+            if abs(current) <= tol:
+                return
+        raise BrakeActiveError(
+            f"Brake load current is {current}; the brake appears active. "
+            "Disconnect it before measuring friction.")
 
     def _detect_torque(self) -> bool:
         """A plugged-in sensor is noisy and off the rails; a floating/absent one is not."""
@@ -77,9 +95,6 @@ class HarpTreadmill:
         v = np.array(vals)
         railed = bool(np.all(v <= _INT16_RAIL[0]) or np.all(v >= _INT16_RAIL[1]))
         return (not railed) and float(v.std()) >= self._cfg.torque_min_std_raw
-
-    def reset_encoder(self) -> None:
-        self._dev.write(treadmill.TareSensors, treadmill.Sensors.ENCODER)
 
     def read_sample(self) -> Sample:
         enc = int(self._dev.read(treadmill.Encoder).payload) & 0xFFFFFFFF  # S32 -> raw uint32 ticks

@@ -14,7 +14,6 @@ def run(cfg, sensor, store, prompt=input, show_plot=True, on_ready=None):
     trials, results = [], []
     for i in range(1, cfg.n_trials + 1):
         prompt(f"\nTrial {i}/{cfg.n_trials}: press Enter, then push the wheel once and let it coast to a stop... ")
-        sensor.reset_encoder()
         if on_ready:
             on_ready()
         print("Waiting for push...")

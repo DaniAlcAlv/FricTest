@@ -30,7 +30,7 @@ frictest --torque off                  # force "no torque sensor" (default: auto
 frictest --help
 ```
 
-Torque sensor: auto-detected at start (noise and rail check); if absent, torque is not recorded (no CSV column, `n/a` in the summary). Brake: the setpoint is forced to 0 and the load current verified at start; the run aborts if the brake appears active. Physical disconnection can't be detected.
+Torque sensor: auto-detected at start (noise and rail check); if absent, torque is not recorded (no CSV column, `n/a` in the summary). Register access is read-only. At start the brake load current is read; if it is non-zero the tool asks for permission before writing 0 to `BrakeCurrentSetPoint`, and aborts if the brake still appears active. Physical disconnection can't be detected.
 
 Each session is saved under `data/<timestamp>/` (`trial_N.csv`, `results.csv`,
 `summary.csv`, `decay.png`). Tests: `pytest`.

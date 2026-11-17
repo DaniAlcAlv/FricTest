@@ -26,7 +26,6 @@ class SimulatedWheel:
         self._pos = 0.0      # rev
         self._v = 0.0        # rev/s
         self._last = time.perf_counter()
-        self._origin = 0.0
 
     def __enter__(self) -> Self:
         return self
@@ -37,9 +36,6 @@ class SimulatedWheel:
     def push(self) -> None:
         self._advance()
         self._v = self.push_speed
-
-    def reset_encoder(self) -> None:
-        self._origin = self._pos
 
     def _advance(self) -> None:
         now = time.perf_counter()
@@ -53,7 +49,7 @@ class SimulatedWheel:
 
     def read_sample(self) -> Sample:
         self._advance()
-        ticks = (self._pos - self._origin) * self.ticks_per_rev
+        ticks = self._pos * self.ticks_per_rev
         if self.noise_ticks:
             ticks += self._rng.normal(0, self.noise_ticks)
         return Sample(time.perf_counter(), int(round(ticks)) % _U32, 0 if self.has_torque else None)
