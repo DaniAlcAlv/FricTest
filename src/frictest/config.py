@@ -1,0 +1,22 @@
+"""All tunable parameters in one place."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Config:
+    # Hardware
+    port: str = "COM3"
+    ticks_per_rev: int = 800          # treadmill-driver encoder resolution
+    # Acquisition
+    n_trials: int = 5
+    sample_rate_hz: float = 100.0
+    start_threshold_rev_s: float = 0.5   # speed that counts as "wheel was pushed"
+    stop_hold_s: float = 1.0             # wheel counts as stopped if it moved
+    stop_max_ticks: int = 3              #   at most this many ticks over this window
+    push_timeout_s: float = 30.0
+    max_trial_s: float = 300.0
+    # Analysis
+    fit_min_rev_s: float = 0.1           # ignore the noisy low-speed tail when fitting
+    smooth_window_s: float = 0.1
+    # Output
+    output_dir: str = "data"

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frictest"
+version = "0.1.0"
+description = "Measure wheel friction from the slope of velocity decay on a Harp treadmill-driver board."
+requires-python = ">=3.12"
+dependencies = ["harp", "numpy", "pandas", "matplotlib"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+frictest = "frictest.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

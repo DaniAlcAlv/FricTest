@@ -1,0 +1,56 @@
+# FricTest
+
+Measure the friction of a wheel from the slope of its velocity decay, using the
+[treadmill-driver](https://github.com/AllenNeuralDynamics/harp.device.treadmill-driver) Harp board.
+
+## How it works
+
+1. Connects to the treadmill board over Harp serial.
+2. Asks you to push the wheel once and let it coast to a stop on its own.
+3. Repeats for a configurable number of trials.
+4. Fits the decay of each trial and reports the slope plus supporting data
+   (slope change across trials, trial-to-trial variability, torque sensor drift).
+
+Per trial: a linear fit of speed vs. time (`slope_rev_s2`, Coulomb-like friction) and an
+exponential fit (`decay_rate_1_s`, viscous-like friction) are both reported.
+
+## Setup
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+## Usage
+
+```powershell
+frictest --port COM3 --trials 5        # real board
+frictest --simulate --trials 3         # no hardware needed
+frictest --help
+```
+
+Each session is saved under `data/<timestamp>/` (`trial_N.csv`, `results.csv`,
+`summary.csv`, `decay.png`). Tests: `pytest`.
+
+## Layout
+
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | All tunable parameters (`Config`) |
+| `models.py` | Data containers (`Sample`, `Trial`, `TrialResult`) |
+| `hardware/` | `WheelSensor` interface; `HarpTreadmill` (real, register map in `registers.py`) and `SimulatedWheel` |
+| `acquisition.py` | Waits for a push, records until the wheel stops |
+| `analysis.py` | Pure functions: encoder -> velocity -> fits -> summary |
+| `storage.py` | `Store` interface, `CsvStore` implementation |
+| `report.py` | Console output and plots |
+| `cli.py` | Wires everything together |
+
+Extending: add a hardware backend by implementing `WheelSensor`; add a database by
+implementing `Store`; add metrics in `analysis.py` only.
+
+## Roadmap
+
+- [ ] Improved data visualization
+- [ ] Database storage (backend to be defined; implement `Store`)
+- [ ] Validate on the real board (register access is untested against hardware; thresholds in `Config` need tuning)

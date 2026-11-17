@@ -1,0 +1,62 @@
+"""Command-line entry point: wires hardware, acquisition, analysis, storage, report."""
+import argparse
+import threading
+from dataclasses import replace
+
+from . import analysis, report
+from .acquisition import record_trial
+from .config import Config
+from .hardware import HarpTreadmill, SimulatedWheel
+from .storage import CsvStore
+
+
+def run(cfg, sensor, store, prompt=input, show_plot=True, on_ready=None):
+    trials, results = [], []
+    for i in range(1, cfg.n_trials + 1):
+        prompt(f"\nTrial {i}/{cfg.n_trials}: press Enter, then push the wheel once and let it coast to a stop... ")
+        sensor.reset_encoder()
+        if on_ready:
+            on_ready()
+        print("Waiting for push...")
+        trial = record_trial(sensor, cfg, i)
+        store.save_trial(trial)
+        res = analysis.analyze(trial, cfg)
+        report.print_result(res)
+        trials.append(trial)
+        results.append(res)
+    summary = analysis.summarize(results)
+    store.save_results(results, summary)
+    report.print_summary(summary)
+    report.plot_trials(trials, results, cfg, save_to=store.dir / "decay.png", show=show_plot)
+    print(f"\nData saved to {store.dir}")
+    return results, summary
+
+
+def main(argv=None):
+    d = Config()
+    p = argparse.ArgumentParser(description="Measure wheel friction from velocity decay.")
+    p.add_argument("--port", default=d.port)
+    p.add_argument("--trials", type=int, default=d.n_trials)
+    p.add_argument("--rate", type=float, default=d.sample_rate_hz, help="sample rate (Hz)")
+    p.add_argument("--out", default=d.output_dir)
+    p.add_argument("--simulate", action="store_true", help="use a simulated wheel (no hardware)")
+    p.add_argument("--no-plot", action="store_true")
+    a = p.parse_args(argv)
+    cfg = replace(d, port=a.port, n_trials=a.trials, sample_rate_hz=a.rate, output_dir=a.out)
+    store = CsvStore(cfg.output_dir)
+
+    if a.simulate:
+        sensor = SimulatedWheel(cfg.ticks_per_rev, noise_ticks=0.2)
+
+        def auto_push():
+            threading.Timer(0.5, sensor.push).start()
+
+        with sensor:
+            run(cfg, sensor, store, prompt=lambda _: None, show_plot=not a.no_plot, on_ready=auto_push)
+    else:
+        with HarpTreadmill(cfg.port) as sensor:
+            run(cfg, sensor, store, show_plot=not a.no_plot)
+
+
+if __name__ == "__main__":
+    main()
