@@ -16,7 +16,7 @@ class SimulatedWheel:
     Uses wall-clock time so it behaves like the real board when polled.
     """
 
-    def __init__(self, ticks_per_rev=800, coulomb=0.05, viscous=0.05,
+    def __init__(self, ticks_per_rev=8192, coulomb=0.05, viscous=0.05,
                  push_speed=2.0, noise_ticks=0.0, seed=0, has_torque=True):
         self.ticks_per_rev = ticks_per_rev
         self.coulomb, self.viscous, self.push_speed = coulomb, viscous, push_speed

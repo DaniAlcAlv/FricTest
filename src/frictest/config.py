@@ -6,7 +6,9 @@ from dataclasses import dataclass
 class Config:
     # Hardware
     port: str = "auto"                # "auto" = probe USB serial ports for the treadmill WhoAmI
-    ticks_per_rev: int = 800          # treadmill-driver encoder resolution
+    # CUI/Same Sky AMT10 encoder: 2048 PPR factory DIP setting, x4 quadrature = 8192 counts/rev.
+    # If the DIP switches are changed, set this to 4 * PPR.
+    ticks_per_rev: int = 8192
     brake_current_tolerance_raw: int = 5  # |TorqueLoadCurrent| above this at zero setpoint = brake active
     torque_probe_samples: int = 50        # readings used to detect a plugged-in torque sensor
     torque_min_std_raw: float = 0.5       # a connected sensor shows at least this much noise
