@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+import numpy as np
 import pandas as pd
 
 from .models import Trial, TrialResult
@@ -23,7 +24,8 @@ class CsvStore:
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def save_trial(self, trial: Trial) -> None:
-        cols = {"t_s": trial.t, "encoder": trial.encoder}
+        cols = {"t_s": trial.t, "encoder": trial.encoder,
+                "stopped": np.arange(len(trial.t)) >= trial.stop_index}
         if trial.torque_raw is not None:      # no torque column when no sensor is plugged in
             cols["torque_raw"] = trial.torque_raw
         pd.DataFrame(cols).to_csv(self.dir / f"trial_{trial.index}.csv", index=False)

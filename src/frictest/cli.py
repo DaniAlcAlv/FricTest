@@ -10,13 +10,13 @@ from .hardware import HarpTreadmill, SimulatedWheel
 from .storage import CsvStore
 
 
-def run(cfg, sensor, store, prompt=input, show_plot=True, on_ready=None):
+def run(cfg, sensor, store, show_plot=True, on_ready=None):
     trials, results = [], []
     for i in range(1, cfg.n_trials + 1):
-        prompt(f"\nTrial {i}/{cfg.n_trials}: press Enter, then push the wheel once and let it coast to a stop... ")
+        print(f"\nTrial {i}/{cfg.n_trials}: push the wheel once (after the beep) and let it coast to a stop.")
+        report.beep()
         if on_ready:
             on_ready()
-        print("Waiting for push...")
         trial = record_trial(sensor, cfg, i)
         store.save_trial(trial)
         res = analysis.analyze(trial, cfg)
@@ -53,7 +53,7 @@ def main(argv=None):
             threading.Timer(0.5, sensor.push).start()
 
         with sensor:
-            run(cfg, sensor, store, prompt=lambda _: None, show_plot=not a.no_plot, on_ready=auto_push)
+            run(cfg, sensor, store, show_plot=not a.no_plot, on_ready=auto_push)
     else:
         forced = {"auto": None, "on": True, "off": False}[a.torque]
         with HarpTreadmill(cfg, torque=forced) as sensor:

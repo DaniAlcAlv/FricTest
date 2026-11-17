@@ -1,4 +1,5 @@
-"""Record one coast-down trial: wait for a push, record until the wheel stops."""
+"""Record one coast-down trial: wait for a push, record until the wheel stops,
+then keep recording post_stop_s with the wheel at rest."""
 import time
 
 import numpy as np
@@ -12,17 +13,19 @@ class AcquisitionError(RuntimeError):
     pass
 
 
-def _stopped(samples: list[Sample], cfg: Config) -> bool:
-    """True if the encoder moved <= stop_max_ticks over the last stop_hold_s.
+def _stop_index(samples: list[Sample], cfg: Config) -> int | None:
+    """Index where the wheel stopped, or None if still moving.
 
-    Windowed on purpose: at typical sample rates one tick is a large per-sample
-    speed step, so a per-sample speed threshold is dominated by quantization.
+    Stopped = encoder moved <= stop_max_ticks over the last stop_hold_s; the stop
+    is placed at the start of that window. Windowed on purpose: at typical sample
+    rates one tick is a large per-sample speed step, so a per-sample speed
+    threshold is dominated by quantization.
     """
     last = samples[-1]
     if last.t - samples[0].t < cfg.stop_hold_s:
-        return False
-    ref = next(s for s in reversed(samples) if last.t - s.t >= cfg.stop_hold_s)
-    return abs(tick_delta(ref.encoder, last.encoder)) <= cfg.stop_max_ticks
+        return None
+    i = next(i for i in range(len(samples) - 1, -1, -1) if last.t - samples[i].t >= cfg.stop_hold_s)
+    return i if abs(tick_delta(samples[i].encoder, last.encoder)) <= cfg.stop_max_ticks else None
 
 
 def _wait_for_push(sensor: WheelSensor, cfg: Config, period: float) -> Sample:
@@ -44,17 +47,24 @@ def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
     samples = [_wait_for_push(sensor, cfg, period)]
     print("Push detected, recording until the wheel stops...")
     last_print = 0.0
-    while not _stopped(samples, cfg):
+    stop = None
+    while stop is None:
         elapsed = samples[-1].t - samples[0].t
         if elapsed > cfg.max_trial_s:
             raise AcquisitionError("Wheel did not stop within max_trial_s.")
-        if elapsed - last_print >= 0.5 and len(samples) > 1:
+        if elapsed - last_print >= 0.5:
             last_print = elapsed
             rev = tick_delta(samples[0].encoder, samples[-1].encoder) / cfg.ticks_per_rev
-            print(f"\r  {elapsed:5.1f} s  {rev:9.1f} rev", end="", flush=True)
+            print(f"\r  {elapsed:5.1f} s  {rev:7.2f} rev", end="", flush=True)
         time.sleep(period)
         samples.append(sensor.read_sample())
+        stop = _stop_index(samples, cfg)
     print()
+
+    # Keep recording until post_stop_s of rest after the stop (part is already in the stop window).
+    while samples[-1].t - samples[stop].t < cfg.post_stop_s:
+        time.sleep(period)
+        samples.append(sensor.read_sample())
 
     t = np.array([s.t for s in samples])
     torque = [s.torque_raw for s in samples]
@@ -63,4 +73,5 @@ def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
         t=t - t[0],
         encoder=np.array([s.encoder for s in samples], dtype=np.uint32),
         torque_raw=None if None in torque else np.array(torque, dtype=np.int16),
+        stop_index=stop,
     )

@@ -9,10 +9,22 @@ from .config import Config
 from .models import Trial, TrialResult
 
 
+def beep() -> None:
+    """Audible 'ready for the next push' cue."""
+    try:
+        import winsound
+        winsound.Beep(1000, 300)
+    except (ImportError, RuntimeError):
+        print("\a", end="", flush=True)
+
+
 def print_result(r: TrialResult) -> None:
     print(f"Trial {r.index}: slope {r.slope_rev_s2:+.4f} rev/s^2  "
           f"(R2 {r.r2_linear:.3f}, "
           f"peak {r.peak_velocity_rev_s:.2f} rev/s, {r.duration_s:.1f} s)")
+    if not math.isnan(r.torque_spin_mean_raw):
+        print(f"  torque spin {r.torque_spin_mean_raw:.1f} +/- {r.torque_spin_std_raw:.1f}   "
+              f"rest {r.torque_rest_mean_raw:.1f} +/- {r.torque_rest_std_raw:.1f} (raw)")
 
 
 def print_summary(s: dict) -> None:
@@ -21,10 +33,12 @@ def print_summary(s: dict) -> None:
     print(f"Slope mean +/- SD:     {s['slope_mean_rev_s2']:+.4f} +/- {s['slope_std_rev_s2']:.4f} rev/s^2 "
           f"(CV {s['slope_cv_pct']:.1f}%)")
     print(f"Slope trend / trial:   {s['slope_trend_per_trial']:+.5f} rev/s^2")
-    if math.isnan(s["torque_mean_raw"]):
+    if math.isnan(s["torque_spin_mean_raw"]):
         print("Torque:                n/a (no torque sensor)")
     else:
-        print(f"Torque mean (raw):     {s['torque_mean_raw']:.1f}  (drift {s['torque_drift_per_trial']:+.2f}/trial)")
+        print(f"Torque spin (raw):     {s['torque_spin_mean_raw']:.1f} +/- {s['torque_spin_std_raw']:.1f}")
+        print(f"Torque rest (raw):     {s['torque_rest_mean_raw']:.1f} +/- {s['torque_rest_std_raw']:.1f}  "
+              f"(drift {s['torque_rest_drift_per_trial']:+.2f}/trial)")
 
 
 def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,

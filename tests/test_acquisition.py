@@ -13,6 +13,8 @@ def test_simulated_trial_end_to_end():
     trial = record_trial(wheel, cfg, 1)
     res = analyze(trial, cfg)
     assert abs(res.slope_rev_s2 + 0.5) < 0.1
+    assert trial.t[-1] - trial.t[trial.stop_index] >= cfg.post_stop_s
+    assert res.torque_rest_mean_raw == 0
 
 
 def test_no_torque_sensor_stores_none(tmp_path):

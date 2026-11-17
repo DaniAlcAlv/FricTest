@@ -18,6 +18,7 @@ class Config:
     start_threshold_rev_s: float = 0.5   # speed that counts as "wheel was pushed"
     stop_hold_s: float = 1.0             # wheel counts as stopped if it moved
     stop_max_ticks: int = 3              #   at most this many ticks over this window
+    post_stop_s: float = 2.0             # keep recording this long at rest after the stop (rest torque)
     push_timeout_s: float = 30.0
     max_trial_s: float = 300.0
     # Analysis

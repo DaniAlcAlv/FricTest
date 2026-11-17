@@ -18,30 +18,40 @@ def velocity(trial: Trial, cfg: Config) -> tuple[np.ndarray, np.ndarray]:
     return trial.t, v
 
 
+def _mean_std(x: np.ndarray | None) -> tuple[float, float]:
+    return (NAN, NAN) if x is None or len(x) == 0 else (float(x.mean()), float(x.std()))
+
+
 def analyze(trial: Trial, cfg: Config) -> TrialResult:
     t, v = velocity(trial, cfg)
-    peak = int(np.argmax(v))
-    mask = v[peak:] >= cfg.fit_min_rev_s
+    stop = trial.stop_index
+    peak = int(np.argmax(v[:stop + 1]))
+    seg_t, seg_v = t[peak:stop + 1], v[peak:stop + 1]
+    mask = seg_v >= cfg.fit_min_rev_s
     if mask.sum() < 3:
         raise ValueError(f"Trial {trial.index}: too few decay samples above fit_min_rev_s.")
-    tf, vf = t[peak:][mask], v[peak:][mask]
+    tf, vf = seg_t[mask], seg_v[mask]
     slope = np.polyfit(tf, vf, 1)[0]
     r2 = np.corrcoef(tf, vf)[0, 1] ** 2 if np.ptp(vf) > 0 else NAN   # R^2 of a linear fit
     tq = trial.torque_raw
+    spin_m, spin_s = _mean_std(None if tq is None else tq[:stop])
+    rest_m, rest_s = _mean_std(None if tq is None else tq[stop:])
     return TrialResult(
         index=trial.index,
         slope_rev_s2=float(slope),
         r2_linear=float(r2),
         peak_velocity_rev_s=float(v[peak]),
-        duration_s=float(t[-1]),
-        torque_mean_raw=NAN if tq is None else float(tq.mean()),
-        torque_std_raw=NAN if tq is None else float(tq.std()),
+        duration_s=float(t[stop]),
+        torque_spin_mean_raw=spin_m,
+        torque_spin_std_raw=spin_s,
+        torque_rest_mean_raw=rest_m,
+        torque_rest_std_raw=rest_s,
     )
 
 
 def summarize(results: list[TrialResult]) -> dict[str, float]:
     df = pd.DataFrame([r.__dict__ for r in results])
-    slope, torque = df["slope_rev_s2"], df["torque_mean_raw"]
+    slope = df["slope_rev_s2"]
     multi = len(df) > 1
 
     def trend(y):
@@ -54,6 +64,9 @@ def summarize(results: list[TrialResult]) -> dict[str, float]:
         "slope_std_rev_s2": sd,
         "slope_cv_pct": abs(sd / slope.mean()) * 100,
         "slope_trend_per_trial": trend(slope),
-        "torque_mean_raw": float(torque.mean()),
-        "torque_drift_per_trial": trend(torque),
+        "torque_spin_mean_raw": float(df["torque_spin_mean_raw"].mean()),
+        "torque_spin_std_raw": float(df["torque_spin_std_raw"].mean()),
+        "torque_rest_mean_raw": float(df["torque_rest_mean_raw"].mean()),
+        "torque_rest_std_raw": float(df["torque_rest_std_raw"].mean()),
+        "torque_rest_drift_per_trial": trend(df["torque_rest_mean_raw"]),
     }

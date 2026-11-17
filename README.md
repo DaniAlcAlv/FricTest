@@ -6,12 +6,12 @@ Measure the friction of a wheel from the slope of its velocity decay, using the
 ## How it works
 
 1. Connects to the treadmill board over Harp serial.
-2. Asks you to push the wheel once and let it coast to a stop on its own.
+2. Beeps when ready; push the wheel once and let it coast to a stop (no key press needed).
 3. Repeats for a configurable number of trials.
 4. Fits the decay of each trial and reports the slope plus supporting data
    (slope change across trials, trial-to-trial variability, torque sensor drift).
 
-Per trial: a linear fit of speed vs. time gives the slope (`slope_rev_s2`) and R2.
+Per trial: a linear fit of speed vs. time gives the slope (`slope_rev_s2`) and R2. Recording continues 2 s after the wheel stops, and torque is reported as mean +/- SD during the spin and at rest (`stopped` column in `trial_N.csv`).
 
 ## Setup
 

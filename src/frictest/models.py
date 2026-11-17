@@ -22,6 +22,7 @@ class Trial:
     t: np.ndarray                  # s, starting at 0
     encoder: np.ndarray            # raw ticks, uint32
     torque_raw: np.ndarray | None  # int16; None if no torque sensor
+    stop_index: int                # first sample with the wheel stopped; [:stop] spin, [stop:] rest
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,8 @@ class TrialResult:
     slope_rev_s2: float  # linear fit of velocity vs time (negative = decelerating)
     r2_linear: float
     peak_velocity_rev_s: float
-    duration_s: float
-    torque_mean_raw: float
-    torque_std_raw: float
+    duration_s: float    # push to stop
+    torque_spin_mean_raw: float
+    torque_spin_std_raw: float
+    torque_rest_mean_raw: float
+    torque_rest_std_raw: float

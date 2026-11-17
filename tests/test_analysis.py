@@ -12,7 +12,7 @@ def make_trial(coulomb=0.2, v0=3.0, rate=100.0, wrap=False):
     pos = np.concatenate([[0], np.cumsum(v[:-1] / rate)]) * cfg.ticks_per_rev
     start = 2**32 - 500 if wrap else 0
     enc = ((np.round(pos) + start) % 2**32).astype(np.uint32)
-    return Trial(1, t, enc, np.full(len(t), 0, dtype=np.int16)), cfg
+    return Trial(1, t, enc, np.full(len(t), 0, dtype=np.int16), len(t) - 1), cfg
 
 
 def test_recovers_linear_slope():
@@ -36,5 +36,5 @@ def test_trial_without_torque():
     trial, cfg = make_trial()
     trial.torque_raw = None
     r = analyze(trial, cfg)
-    assert np.isnan(r.torque_mean_raw)
-    assert np.isnan(summarize([r])["torque_mean_raw"])
+    assert np.isnan(r.torque_spin_mean_raw) and np.isnan(r.torque_rest_mean_raw)
+    assert np.isnan(summarize([r])["torque_spin_mean_raw"])
