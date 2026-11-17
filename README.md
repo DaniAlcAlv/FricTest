@@ -24,7 +24,8 @@ pip install -e ".[dev]"
 ## Usage
 
 ```powershell
-frictest --port COM3 --trials 5        # real board
+frictest --trials 5                    # real board, port auto-detected
+frictest --port COM3                   # explicit port
 frictest --simulate --trials 3         # no hardware needed
 frictest --torque off                  # force "no torque sensor" (default: auto-detect)
 frictest --help

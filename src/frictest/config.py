@@ -5,7 +5,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Config:
     # Hardware
-    port: str = "COM3"
+    port: str = "auto"                # "auto" = probe USB serial ports for the treadmill WhoAmI
     ticks_per_rev: int = 800          # treadmill-driver encoder resolution
     brake_current_tolerance_raw: int = 5  # |TorqueLoadCurrent| above this at zero setpoint = brake active
     torque_probe_samples: int = 50        # readings used to detect a plugged-in torque sensor

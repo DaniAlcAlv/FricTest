@@ -34,7 +34,7 @@ def run(cfg, sensor, store, prompt=input, show_plot=True, on_ready=None):
 def main(argv=None):
     d = Config()
     p = argparse.ArgumentParser(description="Measure wheel friction from velocity decay.")
-    p.add_argument("--port", default=d.port)
+    p.add_argument("--port", default=d.port, help="serial port, or \"auto\" (default) to detect")
     p.add_argument("--trials", type=int, default=d.n_trials)
     p.add_argument("--rate", type=float, default=d.sample_rate_hz, help="sample rate (Hz)")
     p.add_argument("--out", default=d.output_dir)
@@ -57,6 +57,7 @@ def main(argv=None):
     else:
         forced = {"auto": None, "on": True, "off": False}[a.torque]
         with HarpTreadmill(cfg, torque=forced) as sensor:
+            print(f"Board on {sensor.port}")
             found = "detected" if sensor.has_torque else "not present (torque not recorded)"
             print(f"Torque sensor: {found}")
             run(cfg, sensor, store, show_plot=not a.no_plot)

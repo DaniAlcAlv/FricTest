@@ -42,11 +42,19 @@ def _wait_for_push(sensor: WheelSensor, cfg: Config, period: float) -> Sample:
 def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
     period = 1.0 / cfg.sample_rate_hz
     samples = [_wait_for_push(sensor, cfg, period)]
+    print("Push detected, recording until the wheel stops...")
+    last_print = 0.0
     while not _stopped(samples, cfg):
-        if samples[-1].t - samples[0].t > cfg.max_trial_s:
+        elapsed = samples[-1].t - samples[0].t
+        if elapsed > cfg.max_trial_s:
             raise AcquisitionError("Wheel did not stop within max_trial_s.")
+        if elapsed - last_print >= 0.5 and len(samples) > 1:
+            last_print = elapsed
+            rev = tick_delta(samples[0].encoder, samples[-1].encoder) / cfg.ticks_per_rev
+            print(f"\r  {elapsed:5.1f} s  {rev:9.1f} rev", end="", flush=True)
         time.sleep(period)
         samples.append(sensor.read_sample())
+    print()
 
     t = np.array([s.t for s in samples])
     torque = [s.torque_raw for s in samples]

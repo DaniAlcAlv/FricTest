@@ -25,6 +25,25 @@ class BrakeActiveError(RuntimeError):
     pass
 
 
+def find_port() -> str:
+    """Return the first USB serial port whose device answers with the treadmill WhoAmI.
+
+    Opening a port toggles DTR, which resets some boards (e.g. Arduinos), so only
+    USB ports are probed and the search stops at the first match.
+    """
+    from serial.tools import list_ports
+
+    for p in list_ports.comports():
+        if p.vid is None:          # skip non-USB ports
+            continue
+        try:
+            open_device(treadmill, port=p.device).close()   # raises if WhoAmI mismatches
+            return p.device
+        except Exception:
+            continue
+    raise RuntimeError("No treadmill board found on any USB serial port. Pass --port explicitly.")
+
+
 def ask_permission(question: str) -> bool:
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
@@ -46,7 +65,8 @@ class HarpTreadmill:
 
     def __enter__(self) -> Self:
         # Passing the module makes Harp verify the board's WhoAmI against device.yml.
-        self._dev = open_device(treadmill, port=self._cfg.port)
+        self.port = find_port() if self._cfg.port == "auto" else self._cfg.port
+        self._dev = open_device(treadmill, port=self.port)
         try:
             self.check_brake_off()
             self.has_torque = (self._detect_torque() if self._forced_torque is None
