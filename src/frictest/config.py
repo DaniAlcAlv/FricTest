@@ -12,9 +12,10 @@ class Config:
     brake_current_tolerance_raw: int = 15  # |TorqueLoadCurrent| above this at zero setpoint = brake active
     torque_probe_samples: int = 50        # readings used to detect a plugged-in torque sensor
     torque_min_std_raw: float = 0.5       # a connected sensor shows at least this much noise
-    # Acquisition (samples as fast as the board answers, ~80+ Hz)
+    # Acquisition
+    sample_period_s: float = 0.010       # fixed sampling period (10 ms = 100 Hz)
     n_trials: int = 3
-    start_threshold_rev_s: float = 0.5   # speed that counts as "wheel was pushed"
+    start_threshold_rev_s: float = 1   # speed that counts as "wheel was pushed"
     stop_hold_s: float = 0.5             # wheel counts as stopped if it moved
     stop_max_ticks: int = 3              #   at most this many ticks over this window
     post_stop_s: float = 2.0             # keep recording this long at rest after the stop (rest torque)

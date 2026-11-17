@@ -11,6 +11,7 @@ from .storage import CsvStore
 
 
 def run(cfg, sensor, store, show_plot=True, on_ready=None):
+    store.save_config(cfg)
     trials, results = [], []
     for i in range(1, cfg.n_trials + 1):
         print(f"\nTrial {i}/{cfg.n_trials}: push the wheel once (after the beep) and let it coast to a stop.")
@@ -36,13 +37,14 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Measure wheel friction from velocity decay.")
     p.add_argument("--port", default=d.port, help="serial port, or \"auto\" (default) to detect")
     p.add_argument("--trials", type=int, default=d.n_trials)
+    p.add_argument("--period-ms", type=float, default=d.sample_period_s * 1000, help="sampling period (ms)")
     p.add_argument("--out", default=d.output_dir)
     p.add_argument("--simulate", action="store_true", help="use a simulated wheel (no hardware)")
     p.add_argument("--torque", choices=["auto", "on", "off"], default="auto",
                    help="torque sensor: auto-detect (default), or force on/off")
     p.add_argument("--no-plot", action="store_true")
     a = p.parse_args(argv)
-    cfg = replace(d, port=a.port, n_trials=a.trials, output_dir=a.out)
+    cfg = replace(d, port=a.port, n_trials=a.trials, sample_period_s=a.period_ms / 1000, output_dir=a.out)
     store = CsvStore(cfg.output_dir)
 
     if a.simulate:

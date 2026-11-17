@@ -33,7 +33,8 @@ frictest --help
 
 Torque sensor: auto-detected at start (noise and rail check); if absent, torque is not recorded (no CSV column, `n/a` in the summary). Register access is read-only. At start the brake load current is read; if it is non-zero the tool asks for permission before writing 0 to `BrakeCurrentSetPoint`, and aborts if the brake still appears active. Physical disconnection can't be detected.
 
-Each session is saved under `data/<timestamp>/` (`trial_N.csv`, `results.csv`,
+Each session is saved under `data/<timestamp>/` (`config.json`, `trial_N.csv` with encoder,
+torque and brake current per sample, `results.csv`,
 `summary.csv`, `decay.png`). Tests: `pytest`.
 
 ## Layout

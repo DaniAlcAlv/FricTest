@@ -53,4 +53,4 @@ class SimulatedWheel:
         ticks = self._pos * self.ticks_per_rev
         if self.noise_ticks:
             ticks += self._rng.normal(0, self.noise_ticks)
-        return Sample(time.perf_counter(), int(round(ticks)) % _U32, 0 if self.has_torque else None)
+        return Sample(time.perf_counter(), int(round(ticks)) % _U32, 0 if self.has_torque else None, 0)

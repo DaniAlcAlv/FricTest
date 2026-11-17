@@ -1,4 +1,6 @@
 """Persistence. `Store` is the seam where a database backend can be added later."""
+import dataclasses
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -6,28 +8,35 @@ from typing import Protocol
 import numpy as np
 import pandas as pd
 
+from .config import Config
 from .models import Trial, TrialResult
 
 
 class Store(Protocol):
     dir: Path
 
+    def save_config(self, cfg: Config) -> None: ...
     def save_trial(self, trial: Trial) -> None: ...
     def save_results(self, results: list[TrialResult], summary: dict) -> None: ...
 
 
 class CsvStore:
-    """One timestamped folder per session: trial_N.csv, results.csv, summary.csv."""
+    """One timestamped folder per session: config.json, trial_N.csv, results.csv, summary.csv."""
 
     def __init__(self, root: str | Path):
         self.dir = Path(root) / datetime.now().strftime("%Y%m%d_%H%M%S")
         self.dir.mkdir(parents=True, exist_ok=True)
+
+    def save_config(self, cfg: Config) -> None:
+        (self.dir / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
 
     def save_trial(self, trial: Trial) -> None:
         cols = {"t_s": trial.t, "encoder": trial.encoder,
                 "stopped": np.arange(len(trial.t)) >= trial.stop_index}
         if trial.torque_raw is not None:      # no torque column when no sensor is plugged in
             cols["torque_raw"] = trial.torque_raw
+        if trial.brake_current_raw is not None:
+            cols["brake_current_raw"] = trial.brake_current_raw
         pd.DataFrame(cols).to_csv(self.dir / f"trial_{trial.index}.csv", index=False)
 
     def save_results(self, results: list[TrialResult], summary: dict) -> None:

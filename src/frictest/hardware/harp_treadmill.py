@@ -122,4 +122,4 @@ class HarpTreadmill:
     def read_sample(self) -> Sample:
         enc = self._read(treadmill.Encoder) & 0xFFFFFFFF  # S32 -> raw uint32 ticks
         torque = self._read(treadmill.Torque) if self.has_torque else None
-        return Sample(time.perf_counter(), enc, torque)
+        return Sample(time.perf_counter(), enc, torque, self._read(treadmill.TorqueLoadCurrent))

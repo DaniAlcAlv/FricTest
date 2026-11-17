@@ -14,6 +14,7 @@ class Sample:
     t: float                # seconds, monotonic
     encoder: int            # raw encoder ticks (uint32)
     torque_raw: int | None  # raw torque sensor (int16); None if no sensor
+    brake_current_raw: int  # raw TorqueLoadCurrent (int16)
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Trial:
     encoder: np.ndarray            # raw ticks, uint32
     torque_raw: np.ndarray | None  # int16; None if no torque sensor
     stop_index: int                # first sample with the wheel stopped; [:stop] spin, [stop:] rest
+    brake_current_raw: np.ndarray | None = None  # int16
 
 
 @dataclass(frozen=True)
