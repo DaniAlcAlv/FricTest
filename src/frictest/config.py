@@ -7,6 +7,9 @@ class Config:
     # Hardware
     port: str = "COM3"
     ticks_per_rev: int = 800          # treadmill-driver encoder resolution
+    brake_current_tolerance_raw: int = 5  # |TorqueLoadCurrent| above this at zero setpoint = brake active
+    torque_probe_samples: int = 50        # readings used to detect a plugged-in torque sensor
+    torque_min_std_raw: float = 0.5       # a connected sensor shows at least this much noise
     # Acquisition
     n_trials: int = 5
     sample_rate_hz: float = 100.0

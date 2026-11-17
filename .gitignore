@@ -22,3 +22,6 @@ Thumbs.db
 # Recorded sessions
 data/
 *.egg-info/
+
+# Claude Code
+.claude/

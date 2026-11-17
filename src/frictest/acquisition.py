@@ -65,5 +65,6 @@ def record_trial(sensor: WheelSensor, cfg: Config, index: int,
         index=index,
         t=t - t[0],
         encoder=np.array([s.encoder for s in samples], dtype=np.uint32),
-        torque_raw=np.array([s.torque_raw for s in samples], dtype=np.uint16),
+        torque_raw=(None if any(s.torque_raw is None for s in samples)
+                    else np.array([s.torque_raw for s in samples], dtype=np.int16)),
     )

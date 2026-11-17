@@ -23,9 +23,10 @@ class CsvStore:
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def save_trial(self, trial: Trial) -> None:
-        pd.DataFrame({"t_s": trial.t, "encoder": trial.encoder,
-                      "torque_raw": trial.torque_raw}).to_csv(
-            self.dir / f"trial_{trial.index}.csv", index=False)
+        cols = {"t_s": trial.t, "encoder": trial.encoder}
+        if trial.torque_raw is not None:      # no torque column when no sensor is plugged in
+            cols["torque_raw"] = trial.torque_raw
+        pd.DataFrame(cols).to_csv(self.dir / f"trial_{trial.index}.csv", index=False)
 
     def save_results(self, results: list[TrialResult], summary: dict) -> None:
         pd.DataFrame([r.__dict__ for r in results]).to_csv(self.dir / "results.csv", index=False)

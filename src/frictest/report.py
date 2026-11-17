@@ -10,7 +10,7 @@ from .models import Trial, TrialResult
 
 def print_result(r: TrialResult) -> None:
     print(f"Trial {r.index}: slope {r.slope_rev_s2:+.4f} rev/s^2  "
-          f"(R2 {r.r2_linear:.3f}, k {r.decay_rate_1_s:.3f} 1/s, "
+          f"(R2 {r.r2_linear:.3f}, "
           f"peak {r.peak_velocity_rev_s:.2f} rev/s, {r.duration_s:.1f} s)")
 
 
@@ -20,7 +20,10 @@ def print_summary(s: dict) -> None:
     print(f"Slope mean +/- SD:     {s['slope_mean_rev_s2']:+.4f} +/- {s['slope_std_rev_s2']:.4f} rev/s^2 "
           f"(CV {s['slope_cv_pct']:.1f}%)")
     print(f"Slope trend / trial:   {s['slope_trend_per_trial']:+.5f} rev/s^2")
-    print(f"Torque mean (raw):     {s['torque_mean_raw']:.1f}  (drift {s['torque_drift_per_trial']:+.2f}/trial)")
+    if s["torque_mean_raw"] != s["torque_mean_raw"]:   # NaN
+        print("Torque:                n/a (no torque sensor)")
+    else:
+        print(f"Torque mean (raw):     {s['torque_mean_raw']:.1f}  (drift {s['torque_drift_per_trial']:+.2f}/trial)")
 
 
 def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,

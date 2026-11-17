@@ -17,10 +17,11 @@ class SimulatedWheel:
     """
 
     def __init__(self, ticks_per_rev=800, coulomb=0.05, viscous=0.05,
-                 push_speed=2.0, noise_ticks=0.0, seed=0):
+                 push_speed=2.0, noise_ticks=0.0, seed=0, has_torque=True):
         self.ticks_per_rev = ticks_per_rev
         self.coulomb, self.viscous, self.push_speed = coulomb, viscous, push_speed
         self.noise_ticks = noise_ticks
+        self.has_torque = has_torque
         self._rng = np.random.default_rng(seed)
         self._pos = 0.0      # rev
         self._v = 0.0        # rev/s
@@ -55,4 +56,4 @@ class SimulatedWheel:
         ticks = (self._pos - self._origin) * self.ticks_per_rev
         if self.noise_ticks:
             ticks += self._rng.normal(0, self.noise_ticks)
-        return Sample(time.perf_counter(), int(round(ticks)) % _U32, 32768)
+        return Sample(time.perf_counter(), int(round(ticks)) % _U32, 0 if self.has_torque else None)

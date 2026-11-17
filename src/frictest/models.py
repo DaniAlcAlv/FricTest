@@ -8,7 +8,7 @@ import numpy as np
 class Sample:
     t: float            # seconds, monotonic
     encoder: int        # raw encoder ticks (uint32)
-    torque_raw: int     # raw torque sensor (uint16)
+    torque_raw: int | None  # raw torque sensor (int16); None if no sensor
 
 
 @dataclass
@@ -16,14 +16,13 @@ class Trial:
     index: int
     t: np.ndarray          # s, starting at 0
     encoder: np.ndarray    # raw ticks, uint32
-    torque_raw: np.ndarray
+    torque_raw: np.ndarray | None    # int16; None if no torque sensor
 
 
 @dataclass(frozen=True)
 class TrialResult:
     index: int
     slope_rev_s2: float        # linear fit of velocity vs time (negative = decelerating)
-    decay_rate_1_s: float      # exponential fit rate k, v ~ exp(-k t)
     r2_linear: float
     peak_velocity_rev_s: float
     duration_s: float

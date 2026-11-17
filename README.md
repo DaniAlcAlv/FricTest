@@ -11,8 +11,7 @@ Measure the friction of a wheel from the slope of its velocity decay, using the
 4. Fits the decay of each trial and reports the slope plus supporting data
    (slope change across trials, trial-to-trial variability, torque sensor drift).
 
-Per trial: a linear fit of speed vs. time (`slope_rev_s2`, Coulomb-like friction) and an
-exponential fit (`decay_rate_1_s`, viscous-like friction) are both reported.
+Per trial: a linear fit of speed vs. time gives the slope (`slope_rev_s2`) and R2.
 
 ## Setup
 
@@ -27,8 +26,11 @@ pip install -e ".[dev]"
 ```powershell
 frictest --port COM3 --trials 5        # real board
 frictest --simulate --trials 3         # no hardware needed
+frictest --torque off                  # force "no torque sensor" (default: auto-detect)
 frictest --help
 ```
+
+Torque sensor: auto-detected at start (noise and rail check); if absent, torque is not recorded (no CSV column, `n/a` in the summary). Brake: the setpoint is forced to 0 and the load current verified at start; the run aborts if the brake appears active. Physical disconnection can't be detected.
 
 Each session is saved under `data/<timestamp>/` (`trial_N.csv`, `results.csv`,
 `summary.csv`, `decay.png`). Tests: `pytest`.
@@ -39,7 +41,7 @@ Each session is saved under `data/<timestamp>/` (`trial_N.csv`, `results.csv`,
 | --- | --- |
 | `config.py` | All tunable parameters (`Config`) |
 | `models.py` | Data containers (`Sample`, `Trial`, `TrialResult`) |
-| `hardware/` | `WheelSensor` interface; `HarpTreadmill` (real, register map in `registers.py`) and `SimulatedWheel` |
+| `hardware/` | `WheelSensor` interface; `HarpTreadmill` (real; registers loaded from `device.yml`, synced from the treadmill-driver repo) and `SimulatedWheel` |
 | `acquisition.py` | Waits for a push, records until the wheel stops |
 | `analysis.py` | Pure functions: encoder -> velocity -> fits -> summary |
 | `storage.py` | `Store` interface, `CsvStore` implementation |
@@ -53,4 +55,5 @@ implementing `Store`; add metrics in `analysis.py` only.
 
 - [ ] Improved data visualization
 - [ ] Database storage (backend to be defined; implement `Store`)
-- [ ] Validate on the real board (register access is untested against hardware; thresholds in `Config` need tuning)
+- [ ] Validate on the real board (hardware access is untested; thresholds in `Config` need tuning)
+- [ ] Use the torque sensor and brake to calibrate the brake (currently the brake is only verified off)

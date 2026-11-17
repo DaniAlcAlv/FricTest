@@ -40,13 +40,15 @@ def main(argv=None):
     p.add_argument("--rate", type=float, default=d.sample_rate_hz, help="sample rate (Hz)")
     p.add_argument("--out", default=d.output_dir)
     p.add_argument("--simulate", action="store_true", help="use a simulated wheel (no hardware)")
+    p.add_argument("--torque", choices=["auto", "on", "off"], default="auto",
+                   help="torque sensor: auto-detect (default), or force on/off")
     p.add_argument("--no-plot", action="store_true")
     a = p.parse_args(argv)
     cfg = replace(d, port=a.port, n_trials=a.trials, sample_rate_hz=a.rate, output_dir=a.out)
     store = CsvStore(cfg.output_dir)
 
     if a.simulate:
-        sensor = SimulatedWheel(cfg.ticks_per_rev, noise_ticks=0.2)
+        sensor = SimulatedWheel(cfg.ticks_per_rev, noise_ticks=0.2, has_torque=a.torque != "off")
 
         def auto_push():
             threading.Timer(0.5, sensor.push).start()
@@ -54,7 +56,10 @@ def main(argv=None):
         with sensor:
             run(cfg, sensor, store, prompt=lambda _: None, show_plot=not a.no_plot, on_ready=auto_push)
     else:
-        with HarpTreadmill(cfg.port) as sensor:
+        forced = {"auto": None, "on": True, "off": False}[a.torque]
+        with HarpTreadmill(cfg, torque=forced) as sensor:
+            found = "detected" if sensor.has_torque else "not present (torque not recorded)"
+            print(f"Torque sensor: {found}")
             run(cfg, sensor, store, show_plot=not a.no_plot)
 
 
