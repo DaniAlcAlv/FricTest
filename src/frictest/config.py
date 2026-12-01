@@ -37,14 +37,21 @@ class Config:
     # Sensor full scale: Transducer Techniques RTS-10 = 10 in-oz (datasheet, docs/datasheets/).
     torque_full_scale_nm: float = 0.0706155   # 10 in-oz
     # Reading at zero torque. The ADC is 12-bit midscale-offset (0-4095, ~2048 unloaded) and
-    # bipolar: counts move up or down with the sign of the torque. On this rig braking torque
-    # drives them DOWN.
+    # bipolar: counts move up or down with the sign of the torque. On this rig braking drives
+    # them DOWN when the wheel turns in direction +1 (every push so far) and UP the other way.
+    # A hanging mass's sign depends only on which side it hangs.
     #
     # This pins the ZERO ONLY. It says nothing about counts-per-N*m, which is set by the
     # amplifier gain and is documented nowhere -- 2048 counts is half the ADC range, NOT the
-    # rated full scale. Do not divide torque_full_scale_nm by 2048 to get a scale factor; the
-    # answer can be off by 3x. The scale comes from `calibrate-torque` with known masses, and
-    # until that exists no raw reading can be converted to N*m at all.
+    # rated full scale. Do not divide torque_full_scale_nm by 2048 to get a scale factor. The
+    # scale comes from `calibrate-torque` with known masses; on 2026-12-01 the 5-20 g points gave
+    # 4.70e-5 and 4.76e-5 N*m/count in two runs (the 35 g load was inconsistent, see
+    # docs/calibration.md section 8), so rated full scale is ~1490 counts and FS/2048 is 27%
+    # wrong. The ADC rails sit at ~137% of rated: a reading near 0 or 4095 is past rating, short
+    # of the 150% destruction point.
+    #
+    # The overload guard is a band around THIS value, not around the fitted r0, because the
+    # sensor's rating is on the total torque crossing it -- pre-stress included, with its sign.
     torque_zero_count: float = 2048.0    # assembly-doc nominal; r0 is fitted, never assumed
     # Assembly acceptance window for the unloaded reading (assembly doc p.9/p.11): 2000-2096 after
     # a good build, and never outside 1500-2500 -- outside that the mount is pre-stressed.
@@ -61,19 +68,47 @@ class Config:
     check_spin_s: float = 5.0            # how long to watch a hand-spun wheel
     torque_safety_fraction_fs: float = 0.8   # refuse loads beyond this fraction of full scale
     torque_safe_overload_fs: float = 1.5     # datasheet "Safe Overload: 150% of R.O." -- destruction above
-    cal_masses_kg: tuple[float, ...] = (0.005, 0.010, 0.020, 0.035, 0.050)
+    # The heaviest mass is set by what the brake can HOLD, not by the sensor. Measured 2026-12-01:
+    # at cal_hold_setpoint_raw the B1 slips at ~38.0 mN*m. 50 g is 38.6 mN*m and slipped every
+    # time; 35 g (27.0 mN*m) holds with 40% margin. Raising the hold setpoint to 24000 (the clamp)
+    # would give ~53 mN*m by extrapolation, on a part of the brake curve never measured -- and if
+    # the wheel were turned backwards against it, the pre-stress adds and the sensor would carry
+    # ~96% of rated. 35 g spans 27 mN*m, which covers the friction (~1.6 mN*m) and most of the
+    # brake sweep; a strain gauge is safe to extrapolate the rest.
+    cal_masses_kg: tuple[float, ...] = (0.005, 0.010, 0.020, 0.035)
     cal_settle_s: float = 1.5            # wait after changing the load before averaging
     cal_average_s: float = 2.0           # averaging window per point
-    cal_min_r2: float = 0.999
-    cal_max_nonlinearity_pct: float = 1.0    # of full scale
+    # Acceptance is set by what the MASSES can explain, not by what the sensor could do with
+    # perfect masses. Commercial slotted masses are good to ~5% and hanging adds ~1% more, which
+    # alone puts the fit at R2 0.996-0.997 and the worst residual at ~1.5-1.7% FS (simulation,
+    # 1st/99th percentile, 5-35 g). The old R2 >= 0.999 / 1% FS failed ~30% of fault-free runs.
+    # These still catch what matters: a mass resting on the floor (R2 ~0.4) and a 20% rub
+    # (R2 ~0.991, 2.8% FS) both fail every time. Tighten cal_mass_tolerance_frac if the masses
+    # are weighed: at 3% the nonlinearity limit drops to ~1.2% FS.
+    cal_mass_tolerance_frac: float = 0.05
+    cal_sensor_nonlinearity_pct: float = 0.1   # RTS datasheet, of rated output
+    cal_min_r2: float = 0.995
     cal_max_hysteresis_pct: float = 2.0      # of full scale
+    # Brake driver setpoint -> coil current: electronics, no masses involved (measured R2 0.99999),
+    # so it keeps the strict threshold the torque fit used to have.
+    driver_min_r2: float = 0.999
     cal_hold_setpoint_raw: int = 20000   # brake setpoint used to hold the wheel during static points
+    # A loaded point whose deflection from zero is off by more than this fraction of what the
+    # points so far predict did not load the sensor. On 2026-12-01 a 50 g mass slipped while
+    # settling, came to rest on the floor, and was recorded as a valid point at the zero reading:
+    # the wheel was still by then, so the encoder check passed, and R2 fell to 0.31.
+    cal_max_point_deviation_frac: float = 0.25
+    cal_retakes: int = 1                 # times the operator is offered to redo a discarded point
+    # A calibration that fails the measurement criteria above can still arm the overload guard:
+    # the guard is a +/-70% band, so a k good to a few percent is plenty. Below this R2 the k is
+    # not trusted even for that (the 2026-12-01 fit with a floor-landed point had R2 0.31).
+    torque_guard_min_r2: float = 0.99
 
     # --- Brake calibration (Placid Industries B1, 0.6-16 oz-in; see docs/datasheets/) ---
     brake_rated_torque_nm: float = 0.1130    # 16 oz-in at 100% rated coil current
     brake_setpoints_raw: tuple[int, ...] = (0, 4000, 8000, 12000, 16000, 20000)
     brake_max_setpoint_raw: int = 24000  # hard clamp on any BrakeCurrentSetPoint write
-    brake_safety_fraction_fs: float = 0.7    # abort a sweep above this fraction of sensor full scale
+    brake_safety_fraction_fs: float = 0.7    # abort a sweep beyond this fraction of FS, either sign
     brake_settle_s: float = 0.3          # dwell after changing the setpoint (datasheet response: 8 ms)
     brake_cooldown_s: float = 1.0        # zero-current dwell between points (demagnetise, cool)
     brake_min_speed_rev_s: float = 0.3   # only average torque above this speed (running, not breakaway)
@@ -117,6 +152,19 @@ class Config:
     # drag and the reaction sensor's sign can all differ by direction. Mixing directions within
     # one sweep silently averages the two.
     warn_on_mixed_direction: bool = True
+    # --- characterize: the ROUTINE per-wheel check (README "Characterize a wheel") ---
+    # Friction from the encoder alone: tau = J * 2pi * |slope|. No masses, no torque sensor (which
+    # under-reads friction, assumption 14), no brake unless --with-brake.
+    characterize_trials: int = 5
+    characterize_min_r2: float = 0.98        # every decay straight = constant (Coulomb) friction
+    characterize_max_cv_pct: float = 5.0     # trial-to-trial; measured 2.6-3.6% on 2026-12-01
+    # Drift across the run is reported, not failed: with 5 trials it is mostly noise (it read 5.7%
+    # on a run with 2.6% CV). Repeated drift in the same direction means the bearing is warming.
+    characterize_warn_trend_pct: float = 5.0
+    # Expected friction for this wheel type [mN*m], or None. Set it once from a few good wheels;
+    # it is what turns "the numbers look fine" into "this wheel is like the others".
+    characterize_friction_range_mnm: tuple[float, float] | None = None
+
     # --- compare-wheels: validate the CAD inertias dynamically (docs/calibration.md section 10)
     # Swapping in a wheel of known, different J and repeating the brake-difference measurement
     # tests J_b/J_a against CAD. It gives no absolute scale -- the sensor is not involved -- but

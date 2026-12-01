@@ -17,7 +17,7 @@ class Store(Protocol):
 
     def save_session(self, meta: dict) -> None: ...
     def save_config(self, cfg: Config) -> None: ...
-    def save_trial(self, trial: Trial) -> None: ...
+    def save_trial(self, trial: Trial, name: str | None = None) -> None: ...
     def save_results(self, results: list[TrialResult], summary: dict) -> None: ...
     def save_calibration(self, cal, name: str) -> None: ...
 
@@ -35,14 +35,15 @@ class CsvStore:
     def save_config(self, cfg: Config) -> None:
         (self.dir / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
 
-    def save_trial(self, trial: Trial) -> None:
+    def save_trial(self, trial: Trial, name: str | None = None) -> None:
+        """Write one raw trace as `<name>.csv` (default `trial_<index>.csv`)."""
         cols = {"t_s": trial.t, "encoder": trial.encoder,
                 "stopped": np.arange(len(trial.t)) >= trial.stop_index}
         if trial.torque_raw is not None:      # no torque column when no sensor is plugged in
             cols["torque_raw"] = trial.torque_raw
         if trial.brake_current_raw is not None:
             cols["brake_current_raw"] = trial.brake_current_raw
-        pd.DataFrame(cols).to_csv(self.dir / f"trial_{trial.index}.csv", index=False)
+        pd.DataFrame(cols).to_csv(self.dir / f"{name or f'trial_{trial.index}'}.csv", index=False)
 
     def save_results(self, results: list[TrialResult], summary: dict) -> None:
         pd.DataFrame([r.__dict__ for r in results]).to_csv(self.dir / "results.csv", index=False)

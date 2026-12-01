@@ -92,6 +92,8 @@ class TorqueCalibration:
     valid: bool
     failures: tuple[str, ...] = ()
     points: tuple[TorqueCalPoint, ...] = field(default=(), repr=False)
+    nonlinearity_limit_pct_fs: float = NAN   # the limit actually applied (scales with the masses)
+    notes: tuple[str, ...] = ()
 
     def to_nm(self, raw):
         """Raw counts -> N*m. Scalar or array."""
@@ -258,6 +260,31 @@ def _hysteresis_pct_fs(up_x, up_y, dn_x, dn_y, full_scale: float) -> float:
 # --------------------------------------------------------------------------- torque sensor
 
 
+def _worst_load(good: list[TorqueCalPoint], k: float, intercept: float, cfg: Config) -> str:
+    """Name the mass the fit disagrees with most, as the mass it actually behaves like.
+
+    A strain gauge rated at 0.1 % nonlinearity does not bend by 2 %; a mislabelled mass, a hanger
+    left uncounted or a string rubbing does. On 2026-12-01 the "35 g" load acted like 36.8 g in one
+    run and 39.4 g in the next while 5-20 g agreed to 1 % -- the load, not the sensor, moved.
+    Stating it as grams points the operator at the scale, not at the electronics.
+    """
+    others = {}
+    for p in good:
+        if p.mass_kg > 0:
+            others.setdefault(p.mass_kg, []).append(p.raw_mean)
+    if len(others) < 3 or k == 0:
+        return ""
+    worst, worst_err = None, 0.0
+    for m, raws in others.items():
+        rest = [p for p in good if p.mass_kg != m]
+        kk, cc = np.polyfit([p.raw_mean for p in rest], [p.torque_nm for p in rest], 1)
+        acts = (kk * float(np.mean(raws)) + cc) / (cfg.gravity_m_s2 * cfg.load_radius_m)
+        if abs(acts - m) > abs(worst_err):
+            worst, worst_err = m, acts - m
+    return (f"; worst load: the {worst * 1000:g} g point behaves like "
+            f"{(worst + worst_err) * 1000:.1f} g against the others -- weigh it as hung")
+
+
 def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueCalibration:
     """Fit tau = k * (r - r0) over the loaded points and test every assumption behind it.
 
@@ -289,8 +316,11 @@ def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueC
     failures = []
     if not (r2 >= cfg.cal_min_r2):
         failures.append(f"R2 {r2:.5f} < {cfg.cal_min_r2} (expect a mechanical fault, not noise)")
-    if not (nonlin_pct <= cfg.cal_max_nonlinearity_pct):
-        failures.append(f"nonlinearity {nonlin_pct:.2f}% FS > {cfg.cal_max_nonlinearity_pct}%")
+    nl_limit = nonlinearity_limit_pct_fs(cfg, float(tau.max()))
+    if not (nonlin_pct <= nl_limit):
+        failures.append(f"nonlinearity {nonlin_pct:.2f}% FS > {nl_limit:.2f}% (what a "
+                        f"{cfg.cal_mass_tolerance_frac:.0%} mass tolerance can explain)"
+                        + _worst_load(good, k, intercept, cfg))
     if np.isnan(hyst_pct):
         failures.append("hysteresis not tested (no descending leg)")
     elif hyst_pct > cfg.cal_max_hysteresis_pct:
@@ -320,7 +350,25 @@ def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueC
         valid=not failures,
         failures=tuple(failures),
         points=tuple(points),
+        nonlinearity_limit_pct_fs=nl_limit,
+        notes=(f"k is only as good as the masses: with a {cfg.cal_mass_tolerance_frac:.0%} "
+               f"tolerance, expect it within about +/-{cfg.cal_mass_tolerance_frac:.0%} "
+               "(simulation, 95%). Weigh the loads as hung to do better.",),
     )
+
+
+def nonlinearity_limit_pct_fs(cfg: Config, max_torque_nm: float) -> float:
+    """Largest residual [% FS] that the stated mass tolerance can produce on its own.
+
+    A mass that is `tol` off puts a residual of up to `tol * tau_max` on the heaviest point,
+    which is where it is largest. On top of that sits the sensor's own datasheet nonlinearity.
+    Scaling with the heaviest load keeps the test equally strict if the masses change: a fixed
+    1 % FS failed ~30 % of fault-free runs with 5-35 g masses at 5 % tolerance (simulation), and
+    would be meaninglessly loose for 5-10 g.
+    """
+    fs = cfg.torque_full_scale_nm
+    return (cfg.cal_mass_tolerance_frac * max_torque_nm / fs * 100
+            + cfg.cal_sensor_nonlinearity_pct)
 
 
 # --------------------------------------------------------------------------- brake
@@ -404,8 +452,8 @@ def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config,
     heat = float(np.max(v * 60 * (tau / OZ_IN_NM) / 1356)) if len(points) else NAN
 
     failures, notes = [], []
-    if not (driver_r2 >= cfg.cal_min_r2):
-        failures.append(f"driver R2 {driver_r2:.5f} < {cfg.cal_min_r2} "
+    if not (driver_r2 >= cfg.driver_min_r2):
+        failures.append(f"driver R2 {driver_r2:.5f} < {cfg.driver_min_r2} "
                         "(setpoint->current should be near-perfect; check supply and coil)")
     # The curve, not the straight line, is the model that has to hold.
     if curve_rms > tol:

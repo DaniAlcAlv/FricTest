@@ -159,7 +159,7 @@ def check_brake_drive(sensor, cfg: Config) -> list[Check]:
                      + ", ".join(f"{int(a)}->{b:.0f}" for a, b in pairs)))
     if rising:
         r2 = float(np.corrcoef(u, i)[0, 1] ** 2)
-        out.append(Check("Driver linearity", PASS if r2 >= cfg.cal_min_r2 else WARN,
+        out.append(Check("Driver linearity", PASS if r2 >= cfg.driver_min_r2 else WARN,
                          f"R2 {r2:.5f} over the test sweep"))
     time.sleep(cfg.brake_settle_s)
     released = abs(float(np.mean([sensor.read_sample().brake_current_raw for _ in range(20)])))

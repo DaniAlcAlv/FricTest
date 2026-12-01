@@ -18,6 +18,37 @@ class AcquisitionError(RuntimeError):
     pass
 
 
+def check_guard(raw, guard: tuple[float, float] | None) -> None:
+    """Abort if a torque reading leaves the safe band.
+
+    The band is two-sided on purpose. The reaction sensor is bipolar about its zero, and on this
+    rig braking drives the counts DOWN -- an `abs(raw) > limit` test, which only ever fires on
+    counts going UP, never armed at all on the 2026-12-01 battery (readings fell to 1524).
+    """
+    if guard is None or raw is None:
+        return
+    lo, hi = guard
+    if not lo <= raw <= hi:
+        raise AcquisitionError(
+            f"Torque reading {raw} left the safety limit band {lo:.0f}-{hi:.0f} counts. "
+            "Brake setpoint too high for this sensor -- see docs/calibration.md section 7.")
+
+
+def release_index(speed: np.ndarray) -> int:
+    """Index of the speed peak: where the hand lets go and the free coast-down begins.
+
+    Everything before it is the push, which is not a decay. With the brake off the push is ~5 of
+    ~300 samples and barely matters; with the brake on the whole coast through the fit window can
+    be ~15 samples, and fitting the 4-10 push samples with it made the 16000 setpoint read 0.65x
+    its sensor torque on 2026-12-01 (docs/calibration.md assumption 13). A 3-sample mean keeps a
+    single noisy sample from being taken as the peak.
+    """
+    if len(speed) < 3:
+        return 0
+    smooth = np.convolve(speed, np.ones(3) / 3, mode="same")
+    return int(np.argmax(smooth))
+
+
 def _stop_index(samples: list[Sample], cfg: Config) -> int | None:
     """Index where the wheel stopped, or None if still moving.
 
@@ -106,6 +137,8 @@ class StaticReading:
     current_mean_raw: float
     moved_ticks: int
     slipped: bool       # the wheel crept: the point measured slip torque, not the applied torque
+    encoder_start: int = 0
+    encoder_end: int = 0
 
 
 def record_static(sensor: WheelSensor, cfg: Config,
@@ -114,7 +147,10 @@ def record_static(sensor: WheelSensor, cfg: Config,
     """Average the torque reading with the wheel held, after letting it settle.
 
     Also checks the encoder did not move: a static calibration point is only valid while the
-    brake holds the load without slipping (assumption 9 in docs/calibration.md).
+    brake holds the load without slipping (assumption 9 in docs/calibration.md). Motion is
+    counted from the start of the SETTLE period, not just the averaging window: a mass that
+    slips during settling and comes to rest on the floor leaves a perfectly still wheel and an
+    unloaded sensor by the time averaging starts.
     """
     if not sensor.has_torque:
         raise AcquisitionError("Static calibration needs the torque sensor.")
@@ -122,7 +158,8 @@ def record_static(sensor: WheelSensor, cfg: Config,
     average = cfg.cal_average_s if average_s is None else average_s
     reader = _PacedReader(sensor, cfg.sample_period_s)
 
-    t0 = reader.read().t
+    first = reader.read()
+    t0 = first.t
     while reader.read().t - t0 < settle:
         pass
 
@@ -132,13 +169,15 @@ def record_static(sensor: WheelSensor, cfg: Config,
 
     torque = np.array([s.torque_raw for s in samples], dtype=float)
     current = np.array([s.brake_current_raw for s in samples], dtype=float)
-    moved = int(abs(tick_delta(samples[0].encoder, samples[-1].encoder)))
+    moved = int(abs(tick_delta(first.encoder, samples[-1].encoder)))
     return StaticReading(
         torque_mean_raw=float(torque.mean()),
         torque_std_raw=float(torque.std()),
         current_mean_raw=float(current.mean()),
         moved_ticks=moved,
         slipped=moved > cfg.stop_max_ticks,
+        encoder_start=int(first.encoder),
+        encoder_end=int(samples[-1].encoder),
     )
 
 
@@ -156,11 +195,11 @@ class BrakeReading:
 
 
 def record_brake_window(sensor: WheelSensor, cfg: Config,
-                        max_raw: float | None = None) -> BrakeReading:
+                        guard: tuple[float, float] | None = None) -> BrakeReading:
     """Push the wheel and average torque over the window where it is still turning fast enough.
 
     The brake characteristic is only meaningful while it slips: a held brake reports
-    breakaway torque (assumption 7). Aborts if the reading passes `max_raw`, which the
+    breakaway torque (assumption 7). Aborts if the reading leaves the `guard` band, which the
     caller sets from the sensor's safety fraction of full scale.
     """
     if not sensor.has_torque:
@@ -170,10 +209,7 @@ def record_brake_window(sensor: WheelSensor, cfg: Config,
 
     while True:
         s = reader.read()
-        if max_raw is not None and abs(s.torque_raw) > max_raw:
-            raise AcquisitionError(
-                f"Torque reading {s.torque_raw} passed the safety limit {max_raw:.0f}. "
-                "Brake setpoint too high for this sensor -- see docs/calibration.md section 7.")
+        check_guard(s.torque_raw, guard)
         samples.append(s)
         if s.t - samples[0].t > cfg.max_trial_s:
             raise AcquisitionError("Wheel did not stop within max_trial_s.")
@@ -231,10 +267,14 @@ class SpindownReading:
     torque_mean_raw: float        # NaN when there is no torque sensor
     n_samples: int
     direction: int = 0            # +1/-1, recorded so assumption 12 can be checked
+    release_t_s: float = 0.0      # time from push detection to the speed peak (end of the push)
+    # The raw coast-down, kept so the fit can be re-checked later. On 2026-12-01 the push-phase
+    # bias could only be inferred, because no trace had been stored.
+    trace: Trial | None = None
 
 
 def record_spindown(sensor: WheelSensor, cfg: Config,
-                    max_raw: float | None = None) -> SpindownReading:
+                    guard: tuple[float, float] | None = None) -> SpindownReading:
     """Record one coast-down and fit its decay slope. Needs only the encoder.
 
     This is the measurement behind the weight-free brake calibration: at a fixed setpoint the
@@ -248,14 +288,12 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
     samples = [_wait_for_push(reader, cfg)]
     while True:
         s = reader.read()
-        if max_raw is not None and s.torque_raw is not None and abs(s.torque_raw) > max_raw:
-            raise AcquisitionError(
-                f"Torque reading {s.torque_raw} passed the safety limit {max_raw:.0f}. "
-                "Brake setpoint too high for this sensor -- see docs/calibration.md section 7.")
+        check_guard(s.torque_raw, guard)
         samples.append(s)
         if s.t - samples[0].t > cfg.max_trial_s:
             raise AcquisitionError("Wheel did not stop within max_trial_s.")
-        if _stop_index(samples, cfg) is not None:
+        stop = _stop_index(samples, cfg)
+        if stop is not None:
             break
 
     t = np.array([s.t for s in samples])
@@ -268,12 +306,14 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
     # confounded and viscous drag is indistinguishable from brake hysteresis.
     lo = max(cfg.spindown_speed_window_rev_s[0], cfg.brake_min_speed_rev_s)
     hi = cfg.spindown_speed_window_rev_s[1]
-    fast = (speed >= lo) & (speed <= hi)
+    # ...and only AFTER the hand lets go: the push is inside the band too (assumption 13).
+    rel = release_index(speed)
+    fast = (speed >= lo) & (speed <= hi) & (np.arange(len(speed)) >= rel)
     if fast.sum() < 6:
         raise AcquisitionError(
-            f"Only {int(fast.sum())} samples in the speed window {lo:.2f}-{hi:.2f} rev/s "
-            f"(peak {speed.max():.2f}). Push the wheel so it coasts through the whole window, "
-            "or widen spindown_speed_window_rev_s.")
+            f"Only {int(fast.sum())} free-decay samples in the speed window {lo:.2f}-{hi:.2f} "
+            f"rev/s (peak {speed.max():.2f}). Push the wheel so it coasts through the whole "
+            "window, or widen spindown_speed_window_rev_s.")
     tf, vf = tm[fast], speed[fast]
 
     slope, intercept, r2 = _linfit_xy(tf, vf)
@@ -296,6 +336,16 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
         torque_mean_raw=float(torque.mean()) if torque is not None else float("nan"),
         n_samples=int(fast.sum()),
         direction=rotation_direction(enc, cfg),
+        release_t_s=float(tm[rel] - t[0]),
+        trace=Trial(
+            index=0,
+            t=t - t[0],
+            encoder=enc,
+            torque_raw=None if not sensor.has_torque
+            else np.array([s.torque_raw for s in samples], dtype=np.int16),
+            stop_index=stop,
+            brake_current_raw=np.array([s.brake_current_raw for s in samples], dtype=np.int16),
+        ),
     )
 
 

@@ -25,7 +25,8 @@ pip install -e ".[dev]"
 
 | Command | What it does | Needs |
 | --- | --- | --- |
-| `frictest run` | Friction measurement (the default; `frictest --trials 5` still works) | nothing |
+| **`frictest characterize`** | **Routine, per wheel:** health check, friction in mN·m, PASS/FAIL. `--with-brake` also calibrates the brake | nothing (the wheel's CAD `J`) |
+| `frictest run` | Raw coast-down trials in rev/s² (the default; `frictest --trials 5` still works) | nothing |
 | `frictest check` | Weight-free hardware self-test | nothing |
 | `frictest calibrate-torque` | Raw counts -> N·m | known masses, `--allow-brake` |
 | `frictest calibrate-brake` | Setpoint -> N·m curve | `--allow-brake`; a torque calibration *or* `--method spindown` |
@@ -42,9 +43,49 @@ frictest --help                        # or: frictest <subcommand> --help
 > `--simulate` always writes under `<out>/sim`, never beside real data. Calibration commands save
 > their result to the top of the output directory, where the next run picks it up 
 
-**Recommended order on a new or reassembled rig:** `check` -> `calibrate-torque` ->
-`calibrate-brake` -> `run`. `compare-wheels` is optional and independent: it needs no masses and
-no torque calibration, so it can be run at any point to check the CAD inertia.
+### Characterize a wheel (the routine)
+
+This is all a regular calibration needs. Five coast-downs, a couple of minutes, no masses:
+
+```powershell
+frictest characterize --label rig3-wheelA                  # friction only
+frictest characterize --label rig3-wheelA --with-brake     # rigs that use the brake in experiments
+frictest characterize --inertia 9.1e-4 --expect-mnm 1.4 1.9   # another wheel type, with its band
+```
+
+```
+=== Wheel characterization: rig3-wheelA ===
+Friction torque:       1.643 +/- 0.043 mN*m  (CV 2.6%, 5 trials)
+Wheel inertia J:       0.00064077 kg*m^2 (sets the scale: friction is only as right as J)
+Decay linearity:       worst trial R2 0.9877
+Verdict:               PASS
+```
+
+Friction is `J · 2π · |slope|`, from the encoder alone. The torque sensor is not used for it: it
+under-reads friction by ~40 % on this rig (docs/calibration.md assumption 14). The verdict fails
+only on what makes the number wrong:
+
+- a decay that is not straight (`characterize_min_r2`);
+- trials that disagree (`characterize_max_cv_pct`, 5 %);
+- friction outside `--expect-mnm`.
+
+Drift across the run and mixed push directions are reported, not failed. Set `--expect-mnm` (or
+`characterize_friction_range_mnm`) once from a few good wheels of a type. Without it, PASS means
+the measurement is sound, not that the wheel is like the others.
+
+`--with-brake` adds the spin-down brake calibration, which also needs no masses. Results go to
+`characterization.json` in the session folder.
+
+---
+
+### Validation (once per rig design, or when `characterize` looks wrong)
+
+Everything below tests the *method* rather than a wheel. It is how the assumptions in
+[docs/calibration.md](docs/calibration.md) were checked, and it only needs repeating after a
+redesign, a reassembly of the sensor mount, or a result that `characterize` cannot explain.
+
+**Order:** `check` -> `calibrate-torque` -> `calibrate-brake --method both`. `compare-wheels` is
+independent: it needs no masses and no torque calibration.
 
 ### Hardware self-test (no masses needed)
 
@@ -72,7 +113,7 @@ every assumption behind these are in [docs/calibration.md](docs/calibration.md) 
 before hanging any mass.**
 
 ```powershell
-frictest calibrate-torque --allow-brake --radius-mm 78.8 --masses-g 5 10 20 35 50
+frictest calibrate-torque --allow-brake --radius-mm 78.8 --masses-g 5 10 20 35   # 50 g slips the hold
 frictest calibrate-brake  --allow-brake          # needs a torque calibration first
 frictest calibrate-torque --simulate --allow-brake   # dry run, no hardware
 ```
@@ -234,19 +275,36 @@ implementing `Store`; add metrics in `analysis.py` only.
 - [ ] Validate on the real board: run `frictest check`, then tune the thresholds in `Config`
       (especially `torque_zero_accept` and `torque_min_std_raw`) to what the rig actually reads
 - [ ] Spin-down brake calibration on the real rig (`--method spindown`) — possible **now**, no masses
-- [ ] First real torque calibration (blocked on calibration masses; 5–50 g). The nominal ceiling
-      is **73 g**, but the mount carries a confirmed ~292-count pre-stress, and the sensor is
-      rated on the *total* torque crossing it — so the real ceiling is lower, and how much lower
-      depends on `k`, which is what this calibration produces. The run bootstraps it: it fits a
-      provisional `k` after two points and refuses any mass the measured pre-stress makes unsafe
+- [x] First real torque calibration (2026-12-01): `k ≈ 4.73e-5 N·m/count` from 5–20 g, reproduced
+      to 1.3 % in two runs. 50 g exceeds the brake's 38.0 mN·m hold and slips, so masses are now 5–35 g
+- [ ] Optional, for better than ±5 % on `k`: weigh every calibration load as hung (hanger and
+      string included), pass the measured values to `--masses-g`, and lower
+      `cal_mass_tolerance_frac` to match. The "35 g" load acted like 36.8 g and then 39.4 g
+- [ ] Re-run the battery with the 2026-12-01 fixes (push excluded from spin-down fits, two-sided
+      guard, floor-landing detection) and confirm spin-down and sensor agree across all setpoints
+- [ ] Find where the missing ~0.6 mN·m of low-torque goes (docs/calibration.md assumption 14):
+      free every cable on the live side of the sensor and repeat `run`
+- [ ] **Idea — single-mass "pendulum" torque calibration.** Hang one mass from a pin at a known
+      CAD radius `r`; torque is `m·g·r·sin(θ − θ₀)` with θ from the encoder and θ₀ fitted.
+      Pulsing the brake lets gravity step the wheel from horizontal toward the bottom on each
+      side, so one run gives dense points in **both torque signs** with no re-hanging. Notes: it
+      only produces the unloading branch; it stalls where the torque equals static friction
+      (which measures breakaway friction for free); a mass-off pass is needed to subtract wheel
+      imbalance; `m·g·r` must stay under the hold torque
 - [ ] Re-seat the torque sensor mount. 292 counts is **6x outside the assembly acceptance window**
       (2000–2096). It biases nothing — every result here is a difference — but it spends sensor
       budget before the brake applies any, and re-torquing is the cheapest headroom available
-- [ ] Confirm which way a hanging mass moves the reading. It must match the direction the brake
-      drives it (down, on this rig), or `k` is fitted over a span of counts the rig never uses
+- [x] Hang the masses on the side that loads the sensor in the same sign as the measurement. A
+      mass's sign depends only on which side it hangs; braking's depends on which way the wheel
+      turns. On 2026-12-01 both drove the counts **down** (masses on the usual side, every push
+      in direction +1), so `k` was fitted over the counts the measurements use
+- [ ] Calibrate the other sign too: hang the masses on the opposite side (counts go up) and
+      compare `k`. Untested so far, and needed before pushing the wheel the other way, which
+      puts braking on that side of zero (assumption 12). The single-mass idea below gives both
+      signs in one run
 - [ ] Set `brake_max_setpoint_raw` from `setpoint_for_torque(safe_torque_limit_nm)` once the first
       real brake calibration exists, so the clamp reflects the measured curve rather than a guess
-- [ ] Report friction in N·m: take the wheel inertia from `--method both`
-      (or `calibration.inertia_kg_m2`) and apply it in `analysis.py`
+- [x] Report friction in N·m: `frictest characterize` (from the CAD `J`)
+- [ ] Set `characterize_friction_range_mnm` from a few good wheels of each type
 - [ ] Run `compare-wheels` against a second wheel to validate the CAD inertia to ~1%. Every
       physical number here scales with `J`, and `J` is currently CAD-only

@@ -166,6 +166,34 @@ def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,
     plt.close(fig)
 
 
+def print_characterization(ch, brake_cal=None) -> bool:
+    """The routine result: one friction number, how far to trust it, and a single verdict."""
+    print(f"\n=== Wheel characterization{f': {ch.label}' if ch.label else ''} ===")
+    print(f"Friction torque:       {ch.friction_mean_nm * 1e3:.3f} +/- {ch.friction_sd_nm * 1e3:.3f} "
+          f"mN*m  (CV {ch.friction_cv_pct:.1f}%, {ch.n_trials} trials)")
+    print(f"  per trial (mN*m):    {', '.join(f'{x * 1e3:.3f}' for x in ch.friction_nm)}")
+    print(f"Wheel inertia J:       {ch.inertia_kg_m2:.5g} kg*m^2 (sets the scale: friction is "
+          "only as right as J)")
+    print(f"Decay linearity:       worst trial R2 {ch.min_r2:.4f}")
+    if ch.expected_range_nm:
+        lo, hi = ch.expected_range_nm
+        print(f"Expected band:         {lo * 1e3:.3f}-{hi * 1e3:.3f} mN*m")
+    if brake_cal is not None:
+        print(f"Brake (spin-down):     {'calibrated' if brake_cal.valid else 'FAILED'} over setpoints "
+              f"{brake_cal.linear_from_setpoint_raw}-{brake_cal.linear_to_setpoint_raw} linear; "
+              "full result above")
+    for n in ch.notes:
+        print(f"Note:                  {n}")
+    failures = list(ch.failures)
+    if brake_cal is not None and not brake_cal.valid:
+        failures += [f"brake: {f}" for f in brake_cal.failures]
+    ok = not failures
+    print(f"Verdict:               {'PASS' if ok else 'FAIL'}")
+    for f in failures:
+        print(f"  - {f}")
+    return ok
+
+
 def print_wheel_comparison(cmp_) -> None:
     """Measured versus CAD inertia ratio for two wheels."""
     def _wheel(tag, label, j, m, f):

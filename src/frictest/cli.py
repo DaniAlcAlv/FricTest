@@ -53,6 +53,54 @@ def run(cfg, sensor, store, show_plot=True, on_ready=None):
     return results, summary
 
 
+# ------------------------------------------------------------------ routine characterization
+
+
+def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -> bool:
+    """The routine per-wheel check: health, friction in N*m, optional brake, one verdict.
+
+    Deliberately small. Everything here needs no masses and no torque calibration: friction comes
+    from the encoder and the wheel's CAD J. The method itself is validated separately, once per
+    rig design (README "Validation"); this answers only "is this wheel working as expected?".
+    """
+    import json
+
+    print("\n=== Health ===")
+    checks = [selftest.check_identity(sensor), selftest.check_brake_off(sensor, cfg)]
+    if sensor.has_torque:
+        checks += selftest.check_torque_zero(sensor, cfg)
+    for c in checks:
+        print(c)
+    failed = [c for c in checks if c.status == selftest.FAIL]
+    if failed:
+        print("\nVerdict:               FAIL (health check)")
+        return False
+
+    results, _ = run(replace(cfg, n_trials=a.trials), sensor, store, show_plot=show_plot,
+                     on_ready=on_ready)
+    expect = tuple(x / 1000 for x in a.expect_mnm) if a.expect_mnm else None
+    ch = analysis.characterize(results, a.inertia, cfg, label=a.label, expected_range_nm=expect)
+
+    brake_cal = None
+    if a.with_brake:
+        print("\n=== Brake (spin-down, no masses) ===")
+        torque_cal = _load_torque_cal(cfg.output_dir, cfg, for_guard=True)
+        zero_raw = _gate_assembly_zero(sensor, cfg, torque_cal)
+        brake_cal = run_spindown_calibration(
+            cfg, sensor, store, a.inertia, on_ready=on_ready, show_plot=show_plot,
+            guard=_brake_guard(cfg, torque_cal),
+            zero_offset_nm=calibration.zero_offset_to_nm(
+                cfg, zero_raw, torque_cal["k_nm_per_count"]) if torque_cal else 0.0)
+
+    ok = report.print_characterization(ch, brake_cal)
+    out = {**{k: v for k, v in ch.__dict__.items()}, "valid": ok,
+           "health": [{"name": c.name, "status": c.status, "detail": c.detail} for c in checks],
+           "brake_calibrated": None if brake_cal is None else brake_cal.valid}
+    (store.dir / "characterization.json").write_text(json.dumps(out, indent=2, default=str))
+    print(f"\nData saved to {store.dir}")
+    return ok
+
+
 # ------------------------------------------------------------------ torque sensor calibration
 
 
@@ -82,16 +130,43 @@ def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True, zero_raw=
 
     points, t0 = [], time.perf_counter()
 
-    def point(mass_kg: float, ascending: bool) -> None:
-        prompt(mass_kg)
-        r = record_static(sensor, cfg)
+    def implausible(mass_kg: float, raw: float) -> str | None:
+        """Why a loaded reading cannot be the load, judged against the points so far.
+
+        The encoder only sees slip while it happens. A mass that slips while settling and comes
+        to rest on the floor leaves a still wheel and an unloaded sensor -- which passed every
+        check on 2026-12-01 and was fitted as a 50 g point at the zero reading.
+        """
+        good = [p for p in points if not p.slipped]
+        if mass_kg <= 0 or len({p.mass_kg for p in good}) < 2:
+            return None
+        gain, zero = np.polyfit([p.torque_nm for p in good], [p.raw_mean for p in good], 1)
+        expected = gain * calibration.torque_from_mass(mass_kg, cfg)
+        got = raw - zero
+        if abs(got - expected) <= cfg.cal_max_point_deviation_frac * abs(expected):
+            return None
+        return (f"deflection {got:+.0f} counts where the points so far predict {expected:+.0f}: "
+                "the load is not reaching the sensor. Is the mass resting on something, or did "
+                "it slip and land?")
+
+    def point(mass_kg: float, ascending: bool) -> bool:
+        """Take one point, offering a retake if it is discarded. True if the brake slipped."""
         tau = calibration.torque_from_mass(mass_kg, cfg)
+        for attempt in range(cfg.cal_retakes + 1):
+            prompt(mass_kg)
+            r = record_static(sensor, cfg)
+            reason = (f"the wheel moved {r.moved_ticks} ticks: the brake did not hold the load"
+                      if r.slipped else implausible(mass_kg, r.torque_mean_raw))
+            print(f"  {mass_kg * 1000:6.1f} g -> {tau:9.5f} N*m   raw {r.torque_mean_raw:8.1f} "
+                  f"+/- {r.torque_std_raw:.1f}" + (f"  DISCARDED: {reason}" if reason else ""))
+            # A slip will recur at the same hold current, so only a misplaced load is retaken.
+            if reason is None or r.slipped or attempt == cfg.cal_retakes:
+                break
+            print("  Retaking this point: re-hang the mass so it hangs freely.")
         points.append(TorqueCalPoint(mass_kg=mass_kg, torque_nm=tau, raw_mean=r.torque_mean_raw,
                                      raw_std=r.torque_std_raw, ascending=ascending,
-                                     t_s=time.perf_counter() - t0, slipped=r.slipped))
-        flag = "  SLIPPED (discarded)" if r.slipped else ""
-        print(f"  {mass_kg * 1000:6.1f} g -> {tau:9.5f} N*m   raw {r.torque_mean_raw:8.1f} "
-              f"+/- {r.torque_std_raw:.1f}{flag}")
+                                     t_s=time.perf_counter() - t0, slipped=reason is not None))
+        return r.slipped
 
     def provisional_limit_kg() -> float | None:
         """Re-derate the mass ceiling from the k the run has measured so far.
@@ -112,7 +187,7 @@ def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True, zero_raw=
     try:
         masses = sorted(cfg.cal_masses_kg)
         point(0.0, True)                                   # zero before
-        for m in masses:
+        for i, m in enumerate(masses):
             bound = provisional_limit_kg()
             if bound is not None and m > bound:
                 raise SystemExit(
@@ -124,7 +199,15 @@ def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True, zero_raw=
                     f"the heavier masses from cal_masses_kg. The points already taken are good "
                     f"and a calibration fitted from them is still valid, just over a shorter "
                     f"span.")
-            point(m, True)                                 # ascending leg
+            if point(m, True):                             # ascending leg
+                # The brake's holding torque is below this load, so every heavier one slips too.
+                skipped = masses[i + 1:]
+                masses = masses[:i]
+                print(f"\n  The brake cannot hold {m * 1000:.0f} g at setpoint "
+                      f"{cfg.cal_hold_setpoint_raw}; it and everything heavier "
+                      f"({[f'{x * 1000:.0f} g' for x in skipped]}) are left out of both legs. "
+                      "Drop them from cal_masses_kg (docs/calibration.md assumption 9).")
+                break
         point(0.0, True)                                   # zero at the turnaround
         for m in reversed(masses):
             point(m, False)                                # descending leg
@@ -157,14 +240,18 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
     store.save_config(cfg)
     store.save_session(_session_meta(sensor))
 
-    k, r0 = torque_cal["k_nm_per_count"], torque_cal["offset_count"]
+    k = torque_cal["k_nm_per_count"]
     offset_nm = calibration.zero_offset_to_nm(cfg, zero_raw, k)
-    max_raw = _brake_safety_limit(cfg, torque_cal, zero_raw)
-    print(f"\nUsing torque calibration k = {k:.6g} N*m/count, r0 = {r0:.1f} counts")
-    print(f"Aborting if the reading passes {max_raw:.0f} counts "
-          f"({calibration.safe_torque_limit_nm(cfg, offset_nm) * 1e3:.2f} mN*m: "
-          f"{cfg.brake_safety_fraction_fs:.0%} of full scale, less {offset_nm * 1e3:.2f} mN*m "
-          f"of assembly pre-stress).")
+    guard = _brake_guard(cfg, torque_cal)
+    # Torque is referenced to THIS session's unloaded reading, not to the r0 of a calibration
+    # fitted earlier: the zero wanders by ~10 counts (0.4 mN*m) between sessions, a quarter of
+    # the friction being measured. On 2026-12-01 a bad r0 was reported as 6 mN*m of "drag".
+    r0 = zero_raw if zero_raw is not None else torque_cal["offset_count"]
+    print(f"\nUsing torque calibration k = {k:.6g} N*m/count, zero {r0:.1f} counts "
+          f"({'measured now' if zero_raw is not None else 'from the calibration fit'})")
+    print(f"Aborting if the reading leaves {guard[0]:.0f}-{guard[1]:.0f} counts "
+          f"(+/-{cfg.brake_safety_fraction_fs:.0%} of full scale about the true zero "
+          f"{cfg.torque_zero_count:.0f}, so assembly pre-stress is counted with its sign).")
 
     points, t0 = [], time.perf_counter()
 
@@ -177,7 +264,7 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
         report.beep()
         if on_ready:
             on_ready()
-        r = record_brake_window(sensor, cfg, max_raw=max_raw)
+        r = record_brake_window(sensor, cfg, guard=guard)
         tau = k * (r.torque_mean_raw - r0)
         points.append(BrakeCalPoint(setpoint_raw=setpoint, current_mean_raw=r.current_mean_raw,
                                     torque_nm=tau, torque_raw_mean=r.torque_mean_raw,
@@ -208,11 +295,12 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
     return cal
 
 
-def record_spindowns(cfg, sensor, on_ready=None, max_raw=None):
+def record_spindowns(cfg, sensor, on_ready=None, guard=None, store=None, tag="spindown"):
     """Coast-down sweep: every setpoint, up and down, repeated. Encoder only.
 
     Returns raw `SpindownPoint`s, which carry no inertia and so no absolute scale -- the caller
-    decides what J to convert them with (or measures it against the static method).
+    decides what J to convert them with (or measures it against the static method). With a
+    `store`, every raw coast-down is saved as `<tag>_<n>_u<setpoint>.csv`.
     """
     spins, t0 = [], time.perf_counter()
 
@@ -227,7 +315,9 @@ def record_spindowns(cfg, sensor, on_ready=None, max_raw=None):
             report.beep()
             if on_ready:
                 on_ready()
-            r = record_spindown(sensor, cfg, max_raw=max_raw)
+            r = record_spindown(sensor, cfg, guard=guard)
+            if store is not None and r.trace is not None:
+                store.save_trial(r.trace, f"{tag}_{len(spins) + 1:02d}_u{setpoint}")
             spins.append(calibration.SpindownPoint(
                 setpoint_raw=setpoint, current_mean_raw=r.current_mean_raw,
                 slope_rev_s2=r.slope_rev_s2, r2=r.r2,
@@ -237,7 +327,8 @@ def record_spindowns(cfg, sensor, on_ready=None, max_raw=None):
                 torque_raw_mean=r.torque_mean_raw, direction=r.direction))
             flag = "" if r.r2 >= cfg.spindown_min_r2 else "   <- not a straight decay"
             print(f"  slope {r.slope_rev_s2:+.4f} rev/s^2   R2 {r.r2:.4f}   "
-                  f"current {r.current_mean_raw:.1f}{flag}")
+                  f"current {r.current_mean_raw:.1f}   push {r.release_t_s * 1000:.0f} ms "
+                  f"(not fitted){flag}")
 
     try:
         for u, ascending in _spindown_order(cfg):
@@ -329,12 +420,12 @@ def _spindown_order(cfg) -> list[tuple[int, bool]]:
 
 
 def run_spindown_calibration(cfg, sensor, store, inertia_kg_m2, spins=None, zero_offset_nm=0.0,
-                             on_ready=None, show_plot=True, max_raw=None, name="brake_spindown"):
+                             on_ready=None, show_plot=True, guard=None, name="brake_spindown"):
     """Brake calibration from coast-down slopes alone: no masses, no torque sensor."""
     if spins is None:
         store.save_config(cfg)
         store.save_session(_session_meta(sensor))
-        spins = record_spindowns(cfg, sensor, on_ready=on_ready, max_raw=max_raw)
+        spins = record_spindowns(cfg, sensor, on_ready=on_ready, guard=guard, store=store)
 
     bad = [s for s in spins if not (s.r2 >= cfg.spindown_min_r2)]
     if bad:
@@ -395,6 +486,21 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
                        help="sampling period (ms)")
     run_p.add_argument("--torque", choices=["auto", "on", "off"], default="auto",
                        help="torque sensor: auto-detect (default), or force on/off")
+
+    ch = sub.add_parser("characterize",
+                        help="ROUTINE: is this wheel OK? Friction in mN*m with a PASS/FAIL "
+                             "verdict. No masses; the brake only with --with-brake")
+    _add_common(ch, d)
+    ch.add_argument("--trials", type=int, default=d.characterize_trials)
+    ch.add_argument("--inertia", type=float, default=d.wheel_inertia_kg_m2,
+                    help="this wheel's CAD inertia J [kg*m^2] (default: the config wheel)")
+    ch.add_argument("--label", default="", help="name of this wheel/rig, recorded in the result")
+    ch.add_argument("--expect-mnm", type=float, nargs=2, metavar=("LO", "HI"),
+                    default=d.characterize_friction_range_mnm,
+                    help="friction band expected for this wheel type [mN*m]; outside it FAILs")
+    ch.add_argument("--with-brake", action="store_true",
+                    help="also calibrate the brake by spin-down (no masses), for rigs that use "
+                         "the brake in experiments. Drives the brake.")
 
     tq = sub.add_parser("calibrate-torque",
                         help="calibrate the torque sensor with hanging masses (needs --allow-brake)")
@@ -522,6 +628,16 @@ def main(argv=None):
                 selftest.run_checks(sensor, cfg, allow_brake=a.allow_brake, prompt=prompt))
         raise SystemExit(0 if ok else 1)
 
+    if a.command == "characterize":
+        kw = dict(_sim_calibration_kwargs(), inertia_kg_m2=a.inertia)   # sim: the wheel asked for
+        with _open_sensor(a, cfg, allow_brake=a.with_brake, **kw) as sensor:
+            if not a.simulate:
+                print(f"Board on {sensor.port}")
+            on_ready = (lambda: threading.Timer(0.3, sensor.push).start()) if a.simulate else None
+            ok = run_characterization(cfg, sensor, CsvStore(cfg.output_dir), a,
+                                      show_plot=show_plot, on_ready=on_ready)
+        raise SystemExit(0 if ok else 1)
+
     if not a.allow_brake:
         raise SystemExit(
             "Calibration drives the brake, which can overload the torque sensor "
@@ -545,21 +661,24 @@ def main(argv=None):
                       spindown_repeats=a.cw_repeats)
         store = CsvStore(cfg.output_dir)
         sensor = _open_sensor(a, cfg, allow_brake=True, **_sim_calibration_kwargs())
+        torque_cal = _load_torque_cal(cfg.output_dir, cfg, for_guard=True)   # guard only
         with sensor:
-            _gate_assembly_zero(sensor, cfg, load_calibration(cfg.output_dir, "torque"))
+            _gate_assembly_zero(sensor, cfg, torque_cal)
             on_ready = (lambda: threading.Timer(0.3, sensor.push).start()) if a.simulate else None
             prompt = (lambda _m: None) if a.simulate else (lambda m: input(f"{m} "))
-            run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=on_ready)
+            run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=on_ready,
+                                 guard=_brake_guard(cfg, torque_cal))
         return
 
     if a.command == "calibrate-brake":
         cfg = replace(cfg, brake_setpoints_raw=tuple(a.setpoints),
                       spindown_repeats=a.repeats)
         needs_sensor = a.method in ("static", "both")
-        torque_cal = load_calibration(cfg.output_dir, "torque")
+        # The spin-down converts nothing with the torque calibration; it only arms the guard.
+        torque_cal = _load_torque_cal(cfg.output_dir, cfg, for_guard=not needs_sensor)
         if needs_sensor and torque_cal is None:
             raise SystemExit(
-                f"No torque calibration found in {cfg.output_dir}. The '{a.method}' method reads "
+                f"No valid torque calibration in {cfg.output_dir}. The '{a.method}' method reads "
                 "brake torque through the torque sensor, so run `frictest calibrate-torque` "
                 "first -- or use `--method spindown`, which needs no masses and no sensor.")
         inertia = _resolve_inertia(a, cfg)
@@ -581,7 +700,7 @@ def main(argv=None):
             elif a.method == "spindown":
                 run_spindown_calibration(
                     cfg, sensor, store, inertia, on_ready=on_ready, show_plot=show_plot,
-                    max_raw=_brake_safety_limit(cfg, torque_cal, zero_raw),
+                    guard=_brake_guard(cfg, torque_cal),
                     # 0 when there is no torque calibration: without a fitted k the pre-stress
                     # cannot be expressed in N*m, so the ceiling stays underated and the run is
                     # unguarded. That is reported at the top of the run, not silently ignored.
@@ -599,7 +718,7 @@ def _resolve_inertia(a, cfg) -> float | None:
     return a.inertia if a.inertia is not None else cfg.wheel_inertia_kg_m2
 
 
-def run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=None):
+def run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=None, guard=None):
     """Alternate between two wheels, measuring J_b/J_a against the same brake torques.
 
     Blocks are INTERLEAVED (A, B, A, B...) on purpose. The brake on this rig failed its own
@@ -615,7 +734,8 @@ def run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=None):
                    f"(J = {j:.5g} kg*m^2): fit this wheel, then press Enter.")
             if a.simulate:
                 sensor.inertia_kg_m2 = j      # the "swap", for a dry run
-            spins[wheel] += record_spindowns(cfg, sensor, on_ready=on_ready)
+            spins[wheel] += record_spindowns(cfg, sensor, on_ready=on_ready, guard=guard,
+                                             store=store, tag=f"wheel{wheel}_b{block + 1}")
 
     for w in ("A", "B"):
         _report_direction(cfg, spins[w])
@@ -642,13 +762,13 @@ def _run_both_methods(cfg, sensor, store, torque_cal, inertia, on_ready=None, sh
     """
     store.save_config(cfg)
     store.save_session(_session_meta(sensor))
-    max_raw = _brake_safety_limit(cfg, torque_cal)
+    guard = _brake_guard(cfg, torque_cal)
 
     print("\n--- Method 1 of 2: static (torque sensor) ---")
     static_cal = run_brake_calibration(cfg, sensor, store, torque_cal, zero_raw=zero_raw,
                                        on_ready=on_ready, show_plot=show_plot)
     print("\n--- Method 2 of 2: spin-down (encoder only) ---")
-    spins = record_spindowns(cfg, sensor, on_ready=on_ready, max_raw=max_raw)
+    spins = record_spindowns(cfg, sensor, on_ready=on_ready, guard=guard, store=store)
 
     cmp_ = calibration.compare_brake_methods(list(static_cal.points), spins,
                                              inertia if inertia else float("nan"), cfg)
@@ -685,25 +805,53 @@ def _gate_assembly_zero(sensor, cfg, torque_cal=None) -> float | None:
         print("  No torque calibration, so this offset cannot be converted to N*m and the "
               "overload guard stays disarmed. Run `frictest calibrate-torque` first.")
         return zero
-    offset = calibration.zero_offset_to_nm(cfg, zero, torque_cal["k_nm_per_count"])
-    limit = calibration.safe_torque_limit_nm(cfg, offset)
-    print(f"  Assembly pre-stress is {offset * 1e3:.2f} mN*m, so the brake ceiling derates from "
-          f"{cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs * 1e3:.2f} to "
-          f"{limit * 1e3:.2f} mN*m.")
+    k = abs(torque_cal["k_nm_per_count"])
+    offset = calibration.zero_offset_to_nm(cfg, zero, k)
+    lo, hi = _brake_guard(cfg, torque_cal)
+    print(f"  Assembly pre-stress is {offset * 1e3:.2f} mN*m. Before the guard trips, the brake "
+          f"can add {(zero - lo) * k * 1e3:.1f} mN*m driving the counts down and "
+          f"{(hi - zero) * k * 1e3:.1f} mN*m driving them up (pre-stress counted with its sign).")
     return zero
 
 
-def _brake_safety_limit(cfg, torque_cal, zero_raw=None) -> float | None:
-    """Raw-count abort threshold, when a torque calibration makes one meaningful.
+def _load_torque_cal(out, cfg=None, for_guard=False) -> dict | None:
+    """The saved torque calibration, or None if there is none -- or it failed its own checks.
 
-    `zero_raw` is the unloaded reading measured at the start of this run: the budget is spent
-    on the assembly's pre-stress first, and only the remainder is available to the brake.
+    An invalid calibration's k and r0 are not a rough answer for MEASURING: on 2026-12-01 one
+    with R2 0.31 was silently used, turned a zero error into 6 mN*m of reported "drag", and armed
+    the overload guard with a meaningless scale.
+
+    With `for_guard`, a calibration that failed only the measurement-grade criteria is still
+    returned if its R2 clears `torque_guard_min_r2`: arming a +/-70% band needs k to a few
+    percent, and refusing it would leave the brake sweep with no guard at all.
+    """
+    cal = load_calibration(out, "torque")
+    if cal is None or cal.get("valid", False):
+        return cal
+    why = "; ".join(cal.get("failures", [])) or "no reason recorded"
+    if for_guard and cfg is not None and cal.get("r2", 0.0) >= cfg.torque_guard_min_r2:
+        print(f"\nThe torque calibration in {out} failed its measurement checks ({why}). It is "
+              f"used ONLY to arm the overload guard (R2 {cal['r2']:.4f} >= "
+              f"{cfg.torque_guard_min_r2}); no torque is converted with it.")
+        return cal
+    print(f"\nIgnoring the torque calibration in {out}: it failed its own checks ({why}). "
+          "Re-run `frictest calibrate-torque`.")
+    return None
+
+
+def _brake_guard(cfg, torque_cal) -> tuple[float, float] | None:
+    """Raw-count band the reading must stay inside, when a torque calibration makes one meaningful.
+
+    Centred on the TRUE zero (`torque_zero_count`), not on the fitted r0: the sensor is rated on
+    the total torque crossing it, so pre-stress counts -- with its sign. Braking that opposes the
+    pre-stress gets more room, braking that adds to it gets less, which a symmetric derating
+    around r0 cannot express. Two-sided because the brake reacts the other way when the wheel
+    turns the other way (assumption 12).
     """
     if not torque_cal:
         return None
-    k, r0 = torque_cal["k_nm_per_count"], torque_cal["offset_count"]
-    offset = calibration.zero_offset_to_nm(cfg, zero_raw, k)
-    return r0 + calibration.safe_torque_limit_nm(cfg, offset) / abs(k)
+    half = cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs / abs(torque_cal["k_nm_per_count"])
+    return cfg.torque_zero_count - half, cfg.torque_zero_count + half
 
 
 def _sim_calibration_kwargs() -> dict:

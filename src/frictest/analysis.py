@@ -1,4 +1,6 @@
 """Pure functions: raw trial -> velocity -> decay slope. No I/O."""
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -51,6 +53,77 @@ def analyze(trial: Trial, cfg: Config) -> TrialResult:
         brake_current_std_raw=brake_s,
         direction=rotation_direction(trial.encoder, cfg),
     )
+
+
+@dataclass(frozen=True)
+class Characterization:
+    """Routine verdict on one wheel system: its friction in N*m and whether to trust it."""
+    label: str
+    inertia_kg_m2: float
+    n_trials: int
+    friction_nm: tuple[float, ...]       # per trial
+    friction_mean_nm: float
+    friction_sd_nm: float
+    friction_cv_pct: float
+    trend_pct: float                     # change across the run, % of the mean
+    min_r2: float
+    directions: tuple[int, ...]
+    expected_range_nm: tuple[float, float] | None
+    valid: bool
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+def characterize(results: list[TrialResult], inertia_kg_m2: float, cfg: Config, label: str = "",
+                 expected_range_nm: tuple[float, float] | None = None) -> Characterization:
+    """Friction torque per trial, tau = J * 2pi * |slope|, and the checks that make it usable.
+
+    Fails only on what makes the number wrong: a decay that is not straight (friction is not
+    constant, or the wheel was touched), trials that disagree, or friction outside the band
+    expected for this wheel type. Drift and mixed push directions are reported, not failed.
+    """
+    if not results:
+        raise ValueError("No trials to characterize.")
+    slopes = np.array([abs(r.slope_rev_s2) for r in results])
+    tau = inertia_kg_m2 * 2 * np.pi * slopes
+    mean = float(tau.mean())
+    sd = float(tau.std(ddof=1)) if len(tau) > 1 else NAN
+    cv = abs(sd / mean) * 100 if mean else NAN
+    trend = (float(np.polyfit(np.arange(len(tau)), tau, 1)[0]) * (len(tau) - 1) / mean * 100
+             if len(tau) > 2 and mean else NAN)
+    r2s = [r.r2_linear for r in results]
+    min_r2 = float(np.nanmin(r2s))
+    directions = tuple(r.direction for r in results)
+
+    failures, notes = [], []
+    curved = [r.index for r in results if not (r.r2_linear >= cfg.characterize_min_r2)]
+    if curved:
+        failures.append(f"trial(s) {curved} not a straight decay (R2 < {cfg.characterize_min_r2}): "
+                        "friction is not constant, or the wheel was touched while coasting")
+    if len(tau) < 3:
+        failures.append(f"only {len(tau)} trial(s); repeatability needs at least 3")
+    elif not (cv <= cfg.characterize_max_cv_pct):
+        failures.append(f"trials disagree: CV {cv:.1f}% > {cfg.characterize_max_cv_pct}% "
+                        "(something is rubbing intermittently, or the pushes were inconsistent)")
+    if expected_range_nm is not None:
+        lo, hi = expected_range_nm
+        if not lo <= mean <= hi:
+            failures.append(f"friction {mean * 1e3:.3f} mN*m outside the expected "
+                            f"{lo * 1e3:.3f}-{hi * 1e3:.3f} mN*m for this wheel type")
+    else:
+        notes.append("no expected friction band set (--expect-mnm), so this says the "
+                     "measurement is sound, not that the wheel is like the others")
+    if abs(trend) > cfg.characterize_warn_trend_pct:
+        notes.append(f"friction {'rose' if trend > 0 else 'fell'} {abs(trend):.1f}% across the run; "
+                     "if that repeats, the bearing is still settling or warming")
+    if len({d for d in directions if d}) > 1:
+        notes.append("pushes went both ways; push the same way every time (assumption 12)")
+    return Characterization(
+        label=label, inertia_kg_m2=inertia_kg_m2, n_trials=len(tau),
+        friction_nm=tuple(float(x) for x in tau), friction_mean_nm=mean, friction_sd_nm=sd,
+        friction_cv_pct=cv, trend_pct=trend, min_r2=min_r2, directions=directions,
+        expected_range_nm=expected_range_nm, valid=not failures,
+        failures=tuple(failures), notes=tuple(notes))
 
 
 def summarize(results: list[TrialResult]) -> dict[str, float]:

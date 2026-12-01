@@ -82,7 +82,76 @@ def test_record_brake_window_aborts_above_the_safety_limit():
     wheel.set_brake(8000)
     threading.Timer(0.2, wheel.push).start()
     with pytest.raises(AcquisitionError, match="safety limit"):
-        record_brake_window(wheel, cfg, max_raw=2100)
+        record_brake_window(wheel, cfg, guard=(1900, 2100))
+
+
+def test_guard_trips_when_counts_go_down():
+    """The real rig's braking drives counts DOWN. The old `abs(raw) > limit` test could not see
+    that at all -- on 2026-12-01 readings fell to 1524 with the guard never armed."""
+    from frictest.acquisition import AcquisitionError, check_guard
+    check_guard(2048, (1000, 3000))
+    check_guard(None, (1000, 3000))          # no sensor
+    check_guard(10, None)                    # no calibration -> no guard
+    with pytest.raises(AcquisitionError, match="safety limit"):
+        check_guard(999, (1000, 3000))
+    with pytest.raises(AcquisitionError, match="safety limit"):
+        check_guard(3001, (1000, 3000))
+
+
+class _ScriptedWheel:
+    """A coast-down with a real push: the hand ramps the speed up, lets go, the brake decays it.
+
+    SimulatedWheel.push() sets the speed instantaneously, so it cannot reproduce the push-phase
+    bias at all; this can.
+    """
+    has_torque = False
+
+    def __init__(self, push_s=0.08, v_lo=0.9, v_peak=1.6, alpha=6.0, idle_s=0.05):
+        import time
+        self.t0 = time.perf_counter()
+        self.push_s, self.v_lo, self.v_peak, self.alpha, self.idle_s = (
+            push_s, v_lo, v_peak, alpha, idle_s)
+
+    def _pos(self, t):
+        a, p, v0, v1, al = self.idle_s, self.push_s, self.v_lo, self.v_peak, self.alpha
+        if t < a:
+            return 0.0
+        if t < a + p:
+            s = t - a
+            return v0 * s + (v1 - v0) * s * s / (2 * p)
+        x = v0 * p + (v1 - v0) * p / 2
+        s = min(t - a - p, v1 / al)
+        return x + v1 * s - al * s * s / 2
+
+    def read_sample(self):
+        import time
+        from frictest.models import Sample
+        time.sleep(0.001)
+        now = time.perf_counter()
+        return Sample(now, int(round(self._pos(now - self.t0) * 8192)) % 2**32, None, 0)
+
+
+def test_spindown_fit_excludes_the_push():
+    """Assumption 13. With the brake on, the push is a large part of the samples in the fit band;
+    fitting it made the 16000 setpoint read 0.65x its sensor torque on 2026-12-01."""
+    from frictest.acquisition import record_spindown
+    cfg = Config(stop_hold_s=0.3)
+    r = record_spindown(_ScriptedWheel(alpha=6.0), cfg)
+    assert r.slope_rev_s2 == pytest.approx(-6.0, rel=0.05)
+    assert 0.0 < r.release_t_s < 0.15
+    assert r.trace is not None and len(r.trace.t) == len(r.trace.encoder)
+
+
+def test_release_index_finds_the_peak_not_a_noise_spike():
+    import numpy as np
+    from frictest.acquisition import release_index
+    v = np.array([1.0, 1.2, 1.4, 1.6, 1.55, 1.5, 1.45, 1.4, 1.35, 1.3])
+    # at the peak or one sample after it (the 3-sample mean can only delay it, which is safe)
+    assert release_index(v) in (3, 4)
+    spiky = v.copy()
+    spiky[7] = 1.7          # a single noisy sample above the true peak, after release
+    assert release_index(spiky) in (3, 4)
+    assert release_index(np.array([1.0])) == 0
 
 
 def test_record_spindown_recovers_brake_torque_without_the_torque_sensor():

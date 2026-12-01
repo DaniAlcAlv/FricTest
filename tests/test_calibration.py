@@ -74,8 +74,11 @@ def test_to_nm_round_trips():
 
 
 def test_nonlinearity_is_rejected():
+    """With 5%-tolerance masses, a bend under ~1.8% FS cannot be told apart from mass error and is
+    accepted (it costs k about as much as the masses already do). One beyond that is rejected."""
     cfg = Config()
-    cal = fit_torque_calibration(_synthetic_points(cfg, curvature=2e-4), cfg)
+    assert fit_torque_calibration(_synthetic_points(cfg, curvature=3e-4), cfg).valid
+    cal = fit_torque_calibration(_synthetic_points(cfg, curvature=4e-4), cfg)
     assert not cal.valid
     assert any("nonlinearity" in f or "R2" in f for f in cal.failures)
 
@@ -586,13 +589,14 @@ def test_max_safe_mass_is_derated_by_prestress():
     cfg = Config()
     plain = calibration.max_safe_mass_kg(cfg)
     assert plain * 1000 == pytest.approx(73.1, abs=0.5)
-    # the real rig's 292-count offset, at the scale the brake sweep implies
-    pre = calibration.zero_offset_to_nm(cfg, 2340.4, 1.007e-4)
+    # the real rig on 2026-12-01: zero 2361 counts, k measured with masses at 4.73e-5 N*m/count
+    pre = calibration.zero_offset_to_nm(cfg, 2361.4, -4.73e-5)
+    assert pre * 1e3 == pytest.approx(14.8, abs=0.1)
     derated = calibration.max_safe_mass_kg(cfg, pre)
     assert derated < plain
-    assert derated * 1000 == pytest.approx(35, abs=1)
-    # the configured 50 g point does NOT fit under that assumption
-    assert max(cfg.cal_masses_kg) > derated
+    assert derated * 1000 == pytest.approx(53.9, abs=1)
+    # every configured mass fits; what limits them now is the brake's hold, not the sensor
+    assert max(cfg.cal_masses_kg) < derated
     # sign must not matter, and it never goes negative
     assert calibration.max_safe_mass_kg(cfg, -pre) == pytest.approx(derated)
     assert calibration.max_safe_mass_kg(cfg, 10.0) == 0.0
