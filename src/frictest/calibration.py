@@ -1,0 +1,567 @@
+"""Pure calibration models and fits. No I/O, no hardware.
+
+Implements the models documented in docs/calibration.md:
+
+  torque sensor   tau = k * (r - r0)                      [N*m from raw counts]
+  brake driver    i   = a * u + b                         [raw current from raw setpoint]
+  brake torque    tau = tau_drag + k_b * i                [N*m from raw current]
+
+Every fit returns the diagnostics that test its own assumptions, plus an explicit
+`valid` flag and the list of failures. A calibration that is merely computed is not
+usable; the caller is expected to check `valid` rather than trust the number.
+"""
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .config import Config
+
+NAN = float("nan")
+OZ_IN_NM = 0.00706155       # 1 inch-ounce in N*m; datasheets quote both the sensor and brake in oz-in
+
+
+# --------------------------------------------------------------------------- known torque
+
+
+def torque_from_mass(mass_kg: float, cfg: Config) -> float:
+    """Torque a hanging mass applies at the wheel rim: tau = m * g * R.
+
+    The wheel's own mass does not appear: its centre of mass is on the rotation axis,
+    so its weight has zero moment arm (docs/calibration.md section 3).
+    """
+    return mass_kg * cfg.gravity_m_s2 * cfg.load_radius_m
+
+
+def max_safe_mass_kg(cfg: Config) -> float:
+    """Heaviest mass that keeps the sensor within torque_safety_fraction_fs of full scale."""
+    return (cfg.torque_full_scale_nm * cfg.torque_safety_fraction_fs
+            / (cfg.gravity_m_s2 * cfg.load_radius_m))
+
+
+# --------------------------------------------------------------------------- containers
+
+
+@dataclass(frozen=True)
+class TorqueCalPoint:
+    """One static load point."""
+    mass_kg: float
+    torque_nm: float        # applied, from mass and radius
+    raw_mean: float         # sensor reading, counts
+    raw_std: float
+    ascending: bool         # True on the up-leg of the sweep, False on the down-leg
+    t_s: float = 0.0        # seconds since the start of the sweep (for drift analysis)
+    slipped: bool = False   # encoder moved during the window -> equilibrium did not hold
+
+
+@dataclass(frozen=True)
+class BrakeCalPoint:
+    """One brake setpoint, measured while the wheel is slipping."""
+    setpoint_raw: int
+    current_mean_raw: float
+    torque_nm: float        # measured brake torque, calibrated via a TorqueCalibration
+    torque_raw_mean: float
+    speed_mean_rev_s: float
+    ascending: bool
+    t_s: float = 0.0
+    # Torque-vs-speed slope measured *within* this coast-down, where the current is fixed.
+    # NaN means the point carries no speed information (assumption 6 untested).
+    torque_speed_slope_nm_per_rev_s: float = NAN
+    speed_span_rev_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class TorqueCalibration:
+    k_nm_per_count: float
+    offset_count: float
+    r2: float
+    residual_rms_count: float
+    nonlinearity_pct_fs: float
+    hysteresis_pct_fs: float
+    zero_return_count: float
+    n_points: int
+    full_scale_nm: float
+    load_radius_m: float
+    valid: bool
+    failures: tuple[str, ...] = ()
+    points: tuple[TorqueCalPoint, ...] = field(default=(), repr=False)
+
+    def to_nm(self, raw):
+        """Raw counts -> N*m. Scalar or array."""
+        return self.k_nm_per_count * (np.asarray(raw, dtype=float) - self.offset_count)
+
+
+@dataclass(frozen=True)
+class BrakeCalibration:
+    # driver: i = a * u + b
+    current_per_setpoint: float
+    current_offset_raw: float
+    driver_r2: float
+    # Full curve through all points: the brake's real law. The B1 torque-vs-current curve is
+    # convex throughout the range this rig can reach, so a single gain is a local convenience
+    # and this polynomial is what `torque_at` actually evaluates.
+    curve_coeffs: tuple[float, ...]
+    curve_degree: int
+    curve_rms_nm: float
+    # brake: tau = tau_drag + k_b * i, the LOCAL gain over the linear window below
+    k_b_nm_per_count: float
+    # Intercept at zero coil current. The reaction sensor sees the whole retarding path, so this
+    # is the brake's residual particle drag PLUS the shaft bearing drag -- i.e. the friction the
+    # wheel feels with the brake off, not the brake's residual alone.
+    drag_nm: float
+    torque_r2: float
+    residual_rms_nm: float
+    hysteresis_pct_fs: float
+    # Torque swing attributable to speed, as a fraction of full scale. 0 = speed-independent.
+    speed_sensitivity: float
+    saturation_setpoint_raw: int | None   # first setpoint above the linear region, if any
+    # Setpoint span over which the linear model is valid. The B1 curve bends at both ends, so a
+    # single gain is only meaningful inside this window.
+    linear_from_setpoint_raw: int
+    linear_to_setpoint_raw: int
+    max_heat_w: float                     # peak slip power; datasheet limit is 3.5 W continuous
+    # Torque beyond which commanding the brake would overload the torque sensor. The brake
+    # outranges the sensor, so this -- not the brake's own capacity -- is the binding limit.
+    safe_torque_limit_nm: float
+    n_points: int
+    valid: bool
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()      # expected properties worth reporting, but not faults
+    points: tuple[BrakeCalPoint, ...] = field(default=(), repr=False)
+
+    def current_at(self, setpoint_raw):
+        """Coil current [raw counts] the driver produces for a raw setpoint."""
+        return (self.current_per_setpoint * np.asarray(setpoint_raw, dtype=float)
+                + self.current_offset_raw)
+
+    def torque_at(self, setpoint_raw):
+        """Predicted brake torque [N*m] for a raw setpoint, through the driver and the curve.
+
+        Uses the fitted curve, not the local linear gain: over the range this rig can reach the
+        B1's response is convex everywhere, so extrapolating the gain is wrong by design.
+        """
+        return np.polyval(self.curve_coeffs, self.current_at(setpoint_raw))
+
+    def setpoint_for_torque(self, torque_nm: float) -> int | None:
+        """Raw setpoint that produces a wanted brake torque, or None if the curve cannot reach it.
+
+        Inverts the curve by search rather than algebraically, so it works for any degree and
+        stays on the measured branch instead of picking up a spurious polynomial root.
+
+        Raises if the wanted torque would overload the torque sensor. The brake outranges the
+        sensor, so a reachable setpoint is not the same as a safe one, and this is the method
+        someone would reach for when using the brake as a torque source.
+        """
+        if torque_nm > self.safe_torque_limit_nm:
+            raise ValueError(
+                f"{torque_nm:.4g} N*m exceeds the safe limit of {self.safe_torque_limit_nm:.4g} N*m "
+                "for this torque sensor. The brake can deliver it; the sensor cannot survive it.")
+        lo = min(p.setpoint_raw for p in self.points)
+        hi = max(p.setpoint_raw for p in self.points)
+        grid = np.linspace(lo, hi, 2048)
+        tau = self.torque_at(grid)
+        if not (tau.min() <= torque_nm <= tau.max()):
+            return None
+        return int(round(float(grid[int(np.argmin(np.abs(tau - torque_nm)))])))
+
+
+@dataclass(frozen=True)
+class SpindownPoint:
+    """One coast-down at a fixed brake setpoint. Encoder only -- no torque sensor needed."""
+    setpoint_raw: int
+    current_mean_raw: float
+    slope_rev_s2: float          # decay slope, negative
+    r2: float
+    # Slopes over the fast and slow halves of the speed range, for the speed-independence test.
+    slope_fast_rev_s2: float = NAN
+    slope_slow_rev_s2: float = NAN
+    speed_mean_rev_s: float = NAN
+    speed_span_rev_s: float = 0.0
+    ascending: bool = True
+    t_s: float = 0.0
+    torque_raw_mean: float = NAN   # sensor reading if present; unused by the fit, kept for compare
+
+
+@dataclass(frozen=True)
+class BrakeComparison:
+    """Static (sensor) versus spin-down (dynamics) brake calibration, on shared setpoints."""
+    n_shared: int
+    shape_r2: float                # how well the two methods agree on the SHAPE of the curve
+    inertia_implied_kg_m2: float   # slope of tau_static vs delta-alpha: a measurement of J
+    inertia_used_kg_m2: float      # what the spin-down fit assumed
+    inertia_ratio: float           # implied / used; 1.0 means the assumed J was right
+    offset_nm: float               # torque the sensor sees that the spin-down cannot: bearing drag
+    valid: bool
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+# --------------------------------------------------------------------------- shared fitting
+
+
+def _linfit(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """Least-squares y = slope*x + intercept, plus R^2. NaN R^2 when x or y is degenerate."""
+    slope, intercept = np.polyfit(x, y, 1)
+    r2 = NAN if np.ptp(x) == 0 or np.ptp(y) == 0 else float(np.corrcoef(x, y)[0, 1] ** 2)
+    return float(slope), float(intercept), r2
+
+
+def _longest_linear_run(x: np.ndarray, y: np.ndarray, tol: float) -> np.ndarray:
+    """Boolean mask of the longest contiguous (in x) run that is straight within `tol`.
+
+    Needed because the brake's torque-vs-current curve bends at BOTH ends: a convex toe at low
+    current and saturation near rated current. Ties are broken toward the flattest run.
+    """
+    order = np.argsort(x)
+    n = len(x)
+    best, best_len, best_err = None, 0, np.inf
+    for start in range(n - 2):
+        for stop in range(start + 3, n + 1):
+            idx = order[start:stop]
+            if len(np.unique(x[idx])) < 2:
+                continue
+            slope, intercept = np.polyfit(x[idx], y[idx], 1)
+            err = float(np.max(np.abs(y[idx] - (slope * x[idx] + intercept))))
+            if err <= tol and (len(idx) > best_len or (len(idx) == best_len and err < best_err)):
+                best, best_len, best_err = idx, len(idx), err
+    mask = np.zeros(n, dtype=bool)
+    if best is None:                      # nothing is straight: fall back to the whole sweep
+        mask[:] = True
+    else:
+        mask[best] = True
+    return mask
+
+
+def _hysteresis_pct_fs(up_x, up_y, dn_x, dn_y, full_scale: float) -> float:
+    """Largest up-leg vs down-leg disagreement at a shared x, as % of full scale.
+
+    NaN when the sweep had no down-leg (nothing to compare), which the caller reports
+    as "not tested" rather than as a pass.
+    """
+    if len(dn_x) == 0 or len(up_x) == 0 or full_scale == 0:
+        return NAN
+    shared = np.intersect1d(up_x, dn_x)
+    if len(shared) == 0:
+        return NAN
+    gaps = [abs(float(np.mean(up_y[up_x == v])) - float(np.mean(dn_y[dn_x == v]))) for v in shared]
+    return max(gaps) / abs(full_scale) * 100
+
+
+# --------------------------------------------------------------------------- torque sensor
+
+
+def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueCalibration:
+    """Fit tau = k * (r - r0) over the loaded points and test every assumption behind it.
+
+    Slipped points are discarded: they measured slip torque, not the applied torque
+    (assumption 9 in docs/calibration.md).
+    """
+    good = [p for p in points if not p.slipped]
+    if len(good) < 3:
+        raise ValueError(f"Need at least 3 non-slipped calibration points, got {len(good)}.")
+
+    raw = np.array([p.raw_mean for p in good])
+    tau = np.array([p.torque_nm for p in good])
+    fs = cfg.torque_full_scale_nm
+
+    # Fit torque as a function of counts, so the slope is k [N*m/count] directly.
+    k, intercept, r2 = _linfit(raw, tau)
+    offset = -intercept / k if k != 0 else NAN          # counts at zero torque
+    resid_nm = tau - (k * raw + intercept)
+    resid_rms_count = float(np.sqrt(np.mean(resid_nm ** 2)) / abs(k)) if k != 0 else NAN
+    nonlin_pct = float(np.max(np.abs(resid_nm)) / fs * 100) if fs else NAN
+
+    up = np.array([p.ascending for p in good])
+    hyst_pct = _hysteresis_pct_fs(tau[up], raw[up], tau[~up], raw[~up],
+                                  fs / abs(k) if k else 0.0)
+
+    zeros = [p.raw_mean for p in points if p.mass_kg == 0 and not p.slipped]
+    zero_return = float(np.ptp(zeros)) if len(zeros) > 1 else NAN
+
+    failures = []
+    if not (r2 >= cfg.cal_min_r2):
+        failures.append(f"R2 {r2:.5f} < {cfg.cal_min_r2} (expect a mechanical fault, not noise)")
+    if not (nonlin_pct <= cfg.cal_max_nonlinearity_pct):
+        failures.append(f"nonlinearity {nonlin_pct:.2f}% FS > {cfg.cal_max_nonlinearity_pct}%")
+    if np.isnan(hyst_pct):
+        failures.append("hysteresis not tested (no descending leg)")
+    elif hyst_pct > cfg.cal_max_hysteresis_pct:
+        failures.append(f"hysteresis {hyst_pct:.2f}% FS > {cfg.cal_max_hysteresis_pct}% "
+                        "(bearing stiction; static readings unreliable)")
+    # Drift counts only if it clears both the fit scatter and the per-point noise: a zero return
+    # inside the noise is not evidence of drift, however small the fit residuals happen to be.
+    noise = float(np.median([p.raw_std for p in good])) if good else NAN
+    drift_limit = np.nanmax([2 * resid_rms_count, noise])
+    if not np.isnan(zero_return) and not np.isnan(drift_limit) and zero_return > drift_limit:
+        failures.append(f"zero drifted {zero_return:.1f} counts, beyond the noise and scatter "
+                        f"floor ({drift_limit:.1f}); fit is drift-limited")
+    if any(p.slipped for p in points):
+        failures.append(f"{sum(p.slipped for p in points)} point(s) slipped and were discarded")
+
+    return TorqueCalibration(
+        k_nm_per_count=k,
+        offset_count=offset,
+        r2=r2,
+        residual_rms_count=resid_rms_count,
+        nonlinearity_pct_fs=nonlin_pct,
+        hysteresis_pct_fs=hyst_pct,
+        zero_return_count=zero_return,
+        n_points=len(good),
+        full_scale_nm=fs,
+        load_radius_m=cfg.load_radius_m,
+        valid=not failures,
+        failures=tuple(failures),
+        points=tuple(points),
+    )
+
+
+# --------------------------------------------------------------------------- brake
+
+
+def safe_torque_limit_nm(cfg: Config, zero_offset_nm: float = 0.0) -> float:
+    """Ceiling on *applied* brake torque, derated by the assembly's own static torque.
+
+    The RTS-10 is rated on the total torque crossing it, so a pre-stressed mount has already
+    spent part of the budget. Spending it twice is how you drive the sensor past its rating
+    while believing you are at 70% of it.
+    """
+    return max(0.0, cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs - abs(zero_offset_nm))
+
+
+def zero_offset_to_nm(cfg: Config, zero_raw: float | None, k_nm_per_count: float) -> float:
+    """Static torque implied by an unloaded reading away from midscale. 0 when unknown."""
+    return 0.0 if zero_raw is None else abs(zero_raw - cfg.torque_zero_count) * abs(k_nm_per_count)
+
+
+def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config,
+                          zero_offset_nm: float = 0.0) -> BrakeCalibration:
+    """Fit the driver (setpoint -> current) and the brake (current -> torque) separately.
+
+    Fitting the two links apart means a torque nonlinearity is attributed to the brake
+    rather than silently absorbed into the driver gain (docs/calibration.md section 4).
+    """
+    if len(points) < 3:
+        raise ValueError(f"Need at least 3 brake points, got {len(points)}.")
+
+    u = np.array([p.setpoint_raw for p in points], dtype=float)
+    i = np.array([p.current_mean_raw for p in points])
+    tau = np.array([p.torque_nm for p in points])
+    v = np.array([p.speed_mean_rev_s for p in points])
+    up = np.array([p.ascending for p in points])
+    fs = cfg.torque_full_scale_nm
+
+    a, b, driver_r2 = _linfit(u, i)
+
+    # Find the usable linear region. The B1's published torque-vs-current curve is convex at low
+    # current and saturates near rated current, so the straight part is in the MIDDLE: testing
+    # only for an upper knee would fit a line through the low-current bend and miss both ends.
+    tol = cfg.brake_linear_tol_fraction_fs * fs
+
+    # The brake's real law: lowest-degree polynomial that fits within tolerance. Degree 1 is tried
+    # first, so a genuinely linear brake still reports a straight line rather than a fitted wiggle.
+    n_distinct = len(np.unique(i))
+    coeffs, degree = None, 1
+    for deg in range(1, min(3, n_distinct - 1) + 1):
+        c = np.polyfit(i, tau, deg)
+        coeffs, degree = c, deg
+        if np.max(np.abs(tau - np.polyval(c, i))) <= tol:
+            break
+    curve_rms = float(np.sqrt(np.mean((tau - np.polyval(coeffs, i)) ** 2)))
+
+    linear = _longest_linear_run(i, tau, tol)
+    k_b, drag, torque_r2 = _linfit(i[linear], tau[linear])
+    lin_u = u[linear]
+    linear_from, linear_to = int(lin_u.min()), int(lin_u.max())
+    sat = None
+    above = u[~linear & (u > lin_u.max())]
+    if len(above):
+        sat = int(above.min())
+
+    resid = tau - (k_b * i + drag)
+    resid_rms = float(np.sqrt(np.mean(resid[linear] ** 2)))
+
+    # Assumption 6: torque is speed-independent. Each point regressed torque on speed within its
+    # own coast-down, at fixed current -- the well-conditioned form of this test. Report the
+    # resulting torque swing across the sampled speed range as a fraction of full scale.
+    slopes = np.array([p.torque_speed_slope_nm_per_rev_s for p in points])[linear]
+    spans = np.array([p.speed_span_rev_s for p in points])[linear]
+    usable = np.isfinite(slopes) & (spans > 0)
+    speed_sens = (float(np.mean(np.abs(slopes[usable]) * spans[usable]) / fs)
+                  if usable.any() and fs else NAN)
+
+    hyst_pct = _hysteresis_pct_fs(u[up & linear], tau[up & linear],
+                                  u[~up & linear], tau[~up & linear], fs)
+
+    # Slip power, from the datasheet formula HEAT(W) = RPM * TORQUE(oz-in) / 1356.
+    heat = float(np.max(v * 60 * (tau / OZ_IN_NM) / 1356)) if len(points) else NAN
+
+    failures, notes = [], []
+    if not (driver_r2 >= cfg.cal_min_r2):
+        failures.append(f"driver R2 {driver_r2:.5f} < {cfg.cal_min_r2} "
+                        "(setpoint->current should be near-perfect; check supply and coil)")
+    # The curve, not the straight line, is the model that has to hold.
+    if curve_rms > tol:
+        failures.append(f"curve fit RMS {curve_rms:.4g} N*m exceeds the {tol:.4g} N*m tolerance "
+                        "even at degree 3; the brake is not behaving repeatably")
+    if degree > 1:
+        notes.append(f"response is nonlinear (degree {degree} curve): expected for this brake. "
+                     "Use torque_at()/setpoint_for_torque(), not the single gain.")
+    if int(linear.sum()) < len(points):
+        notes.append(f"single gain valid only over setpoints {linear_from}-{linear_to} "
+                     f"({int(linear.sum())}/{len(points)} points); outside it use the curve")
+    if heat > cfg.brake_max_heat_w:
+        failures.append(f"slip power reached {heat:.1f} W, above the brake's {cfg.brake_max_heat_w} W "
+                        "continuous rating; shorten the runs or let it cool")
+    if np.isnan(speed_sens):
+        failures.append("speed independence not tested (no within-point speed spread)")
+    elif speed_sens > cfg.brake_speed_residual_tol:
+        failures.append(f"torque varies with speed by {speed_sens:.1%} FS over the sampled range "
+                        f"(> {cfg.brake_speed_residual_tol:.0%}); assumption 6 failed")
+    if np.isnan(hyst_pct):
+        failures.append("hysteresis not tested (no descending leg)")
+    elif hyst_pct > cfg.brake_max_hysteresis_pct:
+        failures.append(f"remanence hysteresis {hyst_pct:.2f}% FS > {cfg.brake_max_hysteresis_pct}%; "
+                        "the zero-current dwell is not resetting the particles")
+
+    return BrakeCalibration(
+        current_per_setpoint=a,
+        current_offset_raw=b,
+        driver_r2=driver_r2,
+        curve_coeffs=tuple(float(c) for c in coeffs),
+        curve_degree=degree,
+        curve_rms_nm=curve_rms,
+        k_b_nm_per_count=k_b,
+        drag_nm=drag,
+        torque_r2=torque_r2,
+        residual_rms_nm=resid_rms,
+        hysteresis_pct_fs=hyst_pct,
+        speed_sensitivity=speed_sens,
+        saturation_setpoint_raw=sat,
+        linear_from_setpoint_raw=linear_from,
+        linear_to_setpoint_raw=linear_to,
+        max_heat_w=heat,
+        safe_torque_limit_nm=safe_torque_limit_nm(cfg, zero_offset_nm),
+        n_points=int(linear.sum()),
+        valid=not failures,
+        failures=tuple(failures),
+        notes=tuple(notes),
+        points=tuple(points),
+    )
+
+
+# --------------------------------------------------------------------------- spin-down brake
+
+def spindown_to_brake_points(spins: list[SpindownPoint],
+                             inertia_kg_m2: float) -> list[BrakeCalPoint]:
+    """Turn coast-down slopes into brake torques: tau_b(u) = J * 2pi * (alpha_u - alpha_0).
+
+    Subtracting the brake-off run cancels the unknown bearing friction, which is why this needs
+    no torque sensor and no masses. The same subtraction is also the method's limitation: what
+    comes out is the brake's torque *above brake-off*, so the residual drag that the static
+    method reads as a non-zero intercept is zero here by construction.
+    """
+    ref = [s for s in spins if s.setpoint_raw == 0]
+    if not ref:
+        raise ValueError("Spin-down calibration needs at least one brake-off (setpoint 0) run.")
+    a0 = float(np.mean([s.slope_rev_s2 for s in ref]))
+    # The reference's own fast/slow split is subtracted too: bearing drag is itself speed
+    # dependent, and without this the test would blame the brake for viscous bearing losses.
+    ref_tilt = float(np.mean([s.slope_fast_rev_s2 - s.slope_slow_rev_s2 for s in ref
+                              if np.isfinite(s.slope_fast_rev_s2 - s.slope_slow_rev_s2)] or [NAN]))
+
+    out = []
+    for s in spins:
+        tau = inertia_kg_m2 * 2 * np.pi * (a0 - s.slope_rev_s2)
+        tilt = s.slope_fast_rev_s2 - s.slope_slow_rev_s2
+        dv = s.speed_span_rev_s / 2
+        slope_nm_per_rev_s = (inertia_kg_m2 * 2 * np.pi * (tilt - ref_tilt) / dv
+                              if dv > 0 and np.isfinite(tilt) and np.isfinite(ref_tilt) else NAN)
+        out.append(BrakeCalPoint(
+            setpoint_raw=s.setpoint_raw, current_mean_raw=s.current_mean_raw,
+            torque_nm=float(tau), torque_raw_mean=s.torque_raw_mean,
+            speed_mean_rev_s=s.speed_mean_rev_s, ascending=s.ascending, t_s=s.t_s,
+            torque_speed_slope_nm_per_rev_s=float(slope_nm_per_rev_s),
+            speed_span_rev_s=s.speed_span_rev_s))
+    return out
+
+
+def compare_brake_methods(static_points: list[BrakeCalPoint],
+                          spins: list[SpindownPoint],
+                          inertia_used_kg_m2: float,
+                          cfg: Config) -> BrakeComparison:
+    """Cross-check the two routes, and get J out of the disagreement.
+
+    At each setpoint the sensor reads a torque and the coast-down gives an angular
+    deceleration. They are related by one unknown constant:
+
+        tau_static(u) = J * (alpha_u - alpha_0) + tau_offset
+
+    So regressing one on the other *measures* J, with the intercept absorbing the torque the
+    sensor sees but the subtraction removes (bearing and residual brake drag). The R^2 of that
+    regression is the real cross-validation: it is scale-free, so it tests whether the two
+    methods agree on the shape of the curve without either having to be right about J.
+    """
+    ref = [s for s in spins if s.setpoint_raw == 0]
+    if not ref:
+        raise ValueError("Comparison needs a brake-off (setpoint 0) spin-down.")
+    a0 = float(np.mean([s.slope_rev_s2 for s in ref]))
+
+    by_setpoint: dict[int, list[float]] = {}
+    for s in spins:
+        by_setpoint.setdefault(s.setpoint_raw, []).append(s.slope_rev_s2)
+
+    x, y = [], []
+    for p in static_points:
+        if p.setpoint_raw in by_setpoint:
+            x.append(2 * np.pi * (a0 - float(np.mean(by_setpoint[p.setpoint_raw]))))
+            y.append(p.torque_nm)
+    x, y = np.array(x), np.array(y)
+
+    failures, notes = [], []
+    if len(x) < 3 or np.ptp(x) == 0:
+        return BrakeComparison(len(x), NAN, NAN, inertia_used_kg_m2, NAN, NAN, False,
+                               (f"only {len(x)} shared setpoint(s) with a usable spread; "
+                                "run both methods over the same sweep",))
+
+    j_implied, offset, shape_r2 = _linfit(x, y)
+    ratio = j_implied / inertia_used_kg_m2 if inertia_used_kg_m2 else NAN
+
+    if not (shape_r2 >= cfg.compare_min_shape_r2):
+        failures.append(f"the two methods disagree on the curve shape (R2 {shape_r2:.4f} < "
+                        f"{cfg.compare_min_shape_r2}); at least one of them is measuring "
+                        "something other than brake torque")
+    if j_implied <= 0:
+        failures.append(f"implied inertia {j_implied:.4g} kg*m^2 is not positive; check that the "
+                        "brake-off run really had the brake off")
+    if np.isfinite(ratio) and not (1 / cfg.compare_max_inertia_ratio <= ratio
+                                   <= cfg.compare_max_inertia_ratio):
+        notes.append(f"measured J is {ratio:.2f}x the assumed value -- the geometric estimate was "
+                     "off, which is expected. Re-run with the measured J for absolute torques.")
+    notes.append(f"intercept {offset:+.5g} N*m is torque the sensor sees but the spin-down "
+                 "subtracts away (bearing + residual brake drag), not an error")
+
+    return BrakeComparison(
+        n_shared=len(x), shape_r2=shape_r2, inertia_implied_kg_m2=j_implied,
+        inertia_used_kg_m2=inertia_used_kg_m2, inertia_ratio=ratio, offset_nm=offset,
+        valid=not failures, failures=tuple(failures), notes=tuple(notes))
+
+
+# --------------------------------------------------------------------------- derived
+
+
+def inertia_kg_m2(slope_brake_off_rev_s2: float, slope_brake_on_rev_s2: float,
+                  brake_torque_nm: float) -> float:
+    """Wheel moment of inertia from a pair of coast-downs: J = d(tau) / d(alpha).
+
+    J*alpha = tau_friction + tau_brake, so subtracting a brake-off run from a brake-on run
+    cancels the unknown friction. alpha = 2*pi*slope, since the project's slope is in rev/s^2.
+    Both slopes are negative (decelerating); the brake-on run decelerates harder.
+    """
+    d_alpha = 2 * np.pi * (slope_brake_off_rev_s2 - slope_brake_on_rev_s2)
+    if d_alpha == 0:
+        return NAN
+    return float(brake_torque_nm / d_alpha)
+
+
+def friction_torque_nm(slope_rev_s2: float, inertia_kg_m2: float) -> float:
+    """Friction torque from a coast-down slope, given the wheel inertia. Positive = retarding."""
+    return float(-inertia_kg_m2 * 2 * np.pi * slope_rev_s2)

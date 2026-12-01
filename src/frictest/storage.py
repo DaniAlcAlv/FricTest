@@ -19,6 +19,7 @@ class Store(Protocol):
     def save_config(self, cfg: Config) -> None: ...
     def save_trial(self, trial: Trial) -> None: ...
     def save_results(self, results: list[TrialResult], summary: dict) -> None: ...
+    def save_calibration(self, cal, name: str) -> None: ...
 
 
 class CsvStore:
@@ -46,3 +47,20 @@ class CsvStore:
     def save_results(self, results: list[TrialResult], summary: dict) -> None:
         pd.DataFrame([r.__dict__ for r in results]).to_csv(self.dir / "results.csv", index=False)
         pd.Series(summary).to_csv(self.dir / "summary.csv", header=["value"])
+
+    def save_calibration(self, cal, name: str) -> None:
+        """Write <name>_calibration.json in the session folder, and point `current.json`
+        at it under the data root so a later run can pick the calibration up."""
+        data = dataclasses.asdict(cal)
+        points = data.pop("points", ())
+        (self.dir / f"{name}_calibration.json").write_text(json.dumps(data, indent=2, default=str))
+        if points:
+            pd.DataFrame(points).to_csv(self.dir / f"{name}_calibration_points.csv", index=False)
+        current = self.dir.parent / f"{name}_calibration.json"
+        current.write_text(json.dumps({**data, "source": self.dir.name}, indent=2, default=str))
+
+
+def load_calibration(root: str | Path, name: str) -> dict | None:
+    """Most recent saved calibration of this kind under the data root, or None."""
+    path = Path(root) / f"{name}_calibration.json"
+    return json.loads(path.read_text()) if path.exists() else None

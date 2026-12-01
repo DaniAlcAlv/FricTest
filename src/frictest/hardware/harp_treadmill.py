@@ -26,6 +26,10 @@ class BrakeActiveError(RuntimeError):
     pass
 
 
+class BrakeNotAllowedError(RuntimeError):
+    """Raised when the brake is commanded on a device that was not opened with allow_brake."""
+
+
 def find_port() -> str:
     """Return the first USB serial port whose device answers with the treadmill WhoAmI.
 
@@ -54,15 +58,19 @@ class HarpTreadmill:
     setpoint, and only after `confirm` grants permission.
 
     `torque`: True/False to force, None to auto-detect a plugged-in sensor.
+    `allow_brake`: opt in to driving the brake (calibration only). The brake can overload the
+    torque sensor -- see docs/calibration.md section 7 -- so this is never on by default.
     """
 
     def __init__(self, cfg: Config, torque: bool | None = None,
-                 confirm: Callable[[str], bool] = ask_permission):
+                 confirm: Callable[[str], bool] = ask_permission,
+                 allow_brake: bool = False):
         self._cfg = cfg
         self._confirm = confirm
         self._forced_torque = torque
         self._dev = None
         self.has_torque = bool(torque)
+        self.brake_capable = allow_brake
 
     def __enter__(self) -> Self:
         # Passing the module makes Harp verify the board's WhoAmI against device.yml.
@@ -72,13 +80,25 @@ class HarpTreadmill:
             self.check_brake_off()
             self.has_torque = (self._detect_torque() if self._forced_torque is None
                                else self._forced_torque)
+            if self.brake_capable:
+                # Firmware interlock: clears the brake setpoint if the torque sensor rails.
+                # The brake outranges the sensor, so this must stay on. Write-only register.
+                self._dev.write(treadmill.EnableTorqueLimit, 1)
         except Exception:
             self.__exit__()
             raise
         return self
 
     def __exit__(self, *args: object) -> None:
-        if self._dev is not None:
+        if self._dev is None:
+            return
+        try:
+            if self.brake_capable:
+                # Release the brake on the way out, including when the body raised.
+                self._dev.write(treadmill.BrakeCurrentSetPoint, 0)
+        except Exception:
+            pass
+        finally:
             self._dev.close()
             self._dev = None
 
@@ -110,6 +130,31 @@ class HarpTreadmill:
             f"Brake load current is {current}; the brake appears active. "
             "Disconnect it before measuring friction.")
 
+    def set_brake(self, setpoint_raw: int) -> None:
+        """Write BrakeCurrentSetPoint, clamped to brake_max_setpoint_raw.
+
+        Only available when the device was opened with allow_brake=True: an uncommanded
+        brake can drive more torque through the RTS-10 than it is rated for.
+        """
+        if not self.brake_capable:
+            raise BrakeNotAllowedError(
+                "Brake use was not enabled. Open HarpTreadmill(allow_brake=True) "
+                "(CLI: --allow-brake) to command the brake.")
+        value = max(0, min(int(setpoint_raw), self._cfg.brake_max_setpoint_raw))
+        self._dev.write(treadmill.BrakeCurrentSetPoint, value)
+
+    def torque_limit_tripped(self) -> bool:
+        """True if the firmware torque interlock has fired and cleared the setpoint."""
+        return self._read(treadmill.TorqueLimitState) > 1
+
+    def clear_torque_limit(self) -> None:
+        """Re-enable the brake after the interlock fired.
+
+        Once tripped, the firmware clears the setpoint and returns WRITE_ERROR on further
+        setpoint writes until this is cleared.
+        """
+        self._dev.write(treadmill.TorqueLimitState, 0)
+
     def _detect_torque(self) -> bool:
         """A plugged-in sensor is noisy and off the rails; a floating/absent one is not."""
         vals = []
@@ -129,7 +174,7 @@ class HarpTreadmill:
             "firmware_version_high": core.FirmwareVersionHigh, "firmware_version_low": core.FirmwareVersionLow,
             "core_version_high": core.CoreVersionHigh, "core_version_low": core.CoreVersionLow,
         }
-        out = {"port": self.port, "torque_sensor": self.has_torque}
+        out = {"port": self.port, "torque_sensor": self.has_torque, "brake_allowed": self.brake_capable}
         for name, reg in regs.items():
             try:
                 val = self._dev.read(reg).payload

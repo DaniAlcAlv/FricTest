@@ -1,6 +1,11 @@
 """Record one coast-down trial: wait for a push, record until the wheel stops,
-then keep recording post_stop_s with the wheel at rest."""
+then keep recording post_stop_s with the wheel at rest.
+
+Also hosts the two calibration recording procedures (see docs/calibration.md):
+`record_static` for a held hanging mass, `record_brake_window` for a slipping brake.
+"""
 import time
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -89,3 +94,189 @@ def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
         stop_index=stop,
         brake_current_raw=np.array([s.brake_current_raw for s in samples], dtype=np.int16),
     )
+
+
+# --------------------------------------------------------------------- calibration recording
+
+
+@dataclass(frozen=True)
+class StaticReading:
+    torque_mean_raw: float
+    torque_std_raw: float
+    current_mean_raw: float
+    moved_ticks: int
+    slipped: bool       # the wheel crept: the point measured slip torque, not the applied torque
+
+
+def record_static(sensor: WheelSensor, cfg: Config,
+                  settle_s: float | None = None,
+                  average_s: float | None = None) -> StaticReading:
+    """Average the torque reading with the wheel held, after letting it settle.
+
+    Also checks the encoder did not move: a static calibration point is only valid while the
+    brake holds the load without slipping (assumption 9 in docs/calibration.md).
+    """
+    if not sensor.has_torque:
+        raise AcquisitionError("Static calibration needs the torque sensor.")
+    settle = cfg.cal_settle_s if settle_s is None else settle_s
+    average = cfg.cal_average_s if average_s is None else average_s
+    reader = _PacedReader(sensor, cfg.sample_period_s)
+
+    t0 = reader.read().t
+    while reader.read().t - t0 < settle:
+        pass
+
+    samples = [reader.read()]
+    while samples[-1].t - samples[0].t < average:
+        samples.append(reader.read())
+
+    torque = np.array([s.torque_raw for s in samples], dtype=float)
+    current = np.array([s.brake_current_raw for s in samples], dtype=float)
+    moved = int(abs(tick_delta(samples[0].encoder, samples[-1].encoder)))
+    return StaticReading(
+        torque_mean_raw=float(torque.mean()),
+        torque_std_raw=float(torque.std()),
+        current_mean_raw=float(current.mean()),
+        moved_ticks=moved,
+        slipped=moved > cfg.stop_max_ticks,
+    )
+
+
+@dataclass(frozen=True)
+class BrakeReading:
+    torque_mean_raw: float
+    torque_std_raw: float
+    current_mean_raw: float
+    speed_mean_rev_s: float
+    n_samples: int
+    # Within this coast-down the current is fixed while the speed sweeps, so regressing torque
+    # on speed here is the well-conditioned test of assumption 6 (speed independence).
+    torque_speed_slope_raw_per_rev_s: float
+    speed_span_rev_s: float
+
+
+def record_brake_window(sensor: WheelSensor, cfg: Config,
+                        max_raw: float | None = None) -> BrakeReading:
+    """Push the wheel and average torque over the window where it is still turning fast enough.
+
+    The brake characteristic is only meaningful while it slips: a held brake reports
+    breakaway torque (assumption 7). Aborts if the reading passes `max_raw`, which the
+    caller sets from the sensor's safety fraction of full scale.
+    """
+    if not sensor.has_torque:
+        raise AcquisitionError("Brake calibration needs the torque sensor.")
+    reader = _PacedReader(sensor, cfg.sample_period_s)
+    samples = [_wait_for_push(reader, cfg)]
+
+    while True:
+        s = reader.read()
+        if max_raw is not None and abs(s.torque_raw) > max_raw:
+            raise AcquisitionError(
+                f"Torque reading {s.torque_raw} passed the safety limit {max_raw:.0f}. "
+                "Brake setpoint too high for this sensor -- see docs/calibration.md section 7.")
+        samples.append(s)
+        if s.t - samples[0].t > cfg.max_trial_s:
+            raise AcquisitionError("Wheel did not stop within max_trial_s.")
+        if _stop_index(samples, cfg) is not None:
+            break
+
+    t = np.array([s.t for s in samples])
+    enc = np.array([s.encoder for s in samples], dtype=np.uint32)
+    # Instantaneous speed between consecutive samples, aligned to the later sample.
+    dt = np.diff(t)
+    speed = np.abs(tick_delta(enc[:-1], enc[1:])) / cfg.ticks_per_rev / np.where(dt > 0, dt, np.inf)
+    fast = speed >= cfg.brake_min_speed_rev_s
+    if fast.sum() < 3:
+        raise AcquisitionError(
+            f"Only {int(fast.sum())} samples above brake_min_speed_rev_s; push the wheel harder.")
+
+    torque = np.array([s.torque_raw for s in samples], dtype=float)[1:][fast]
+    current = np.array([s.brake_current_raw for s in samples], dtype=float)[1:][fast]
+    v = speed[fast]
+    slope = float(np.polyfit(v, torque, 1)[0]) if np.ptp(v) > 0 else float("nan")
+    return BrakeReading(
+        torque_mean_raw=float(torque.mean()),
+        torque_std_raw=float(torque.std()),
+        current_mean_raw=float(current.mean()),
+        speed_mean_rev_s=float(v.mean()),
+        n_samples=int(fast.sum()),
+        torque_speed_slope_raw_per_rev_s=slope,
+        speed_span_rev_s=float(np.ptp(v)),
+    )
+
+
+@dataclass(frozen=True)
+class SpindownReading:
+    slope_rev_s2: float
+    r2: float
+    slope_fast_rev_s2: float      # upper half of the speed range
+    slope_slow_rev_s2: float      # lower half
+    speed_mean_rev_s: float
+    speed_span_rev_s: float
+    current_mean_raw: float
+    torque_mean_raw: float        # NaN when there is no torque sensor
+    n_samples: int
+
+
+def record_spindown(sensor: WheelSensor, cfg: Config,
+                    max_raw: float | None = None) -> SpindownReading:
+    """Record one coast-down and fit its decay slope. Needs only the encoder.
+
+    This is the measurement behind the weight-free brake calibration: at a fixed setpoint the
+    deceleration is (tau_friction + tau_brake)/J, so the *change* in slope between a braked and
+    an unbraked run gives the brake torque without any force ever being applied by hand.
+
+    The fast- and slow-half slopes are fitted separately so a speed-dependent brake shows up as
+    a curved decay rather than being averaged into a single number.
+    """
+    reader = _PacedReader(sensor, cfg.sample_period_s)
+    samples = [_wait_for_push(reader, cfg)]
+    while True:
+        s = reader.read()
+        if max_raw is not None and s.torque_raw is not None and abs(s.torque_raw) > max_raw:
+            raise AcquisitionError(
+                f"Torque reading {s.torque_raw} passed the safety limit {max_raw:.0f}. "
+                "Brake setpoint too high for this sensor -- see docs/calibration.md section 7.")
+        samples.append(s)
+        if s.t - samples[0].t > cfg.max_trial_s:
+            raise AcquisitionError("Wheel did not stop within max_trial_s.")
+        if _stop_index(samples, cfg) is not None:
+            break
+
+    t = np.array([s.t for s in samples])
+    enc = np.array([s.encoder for s in samples], dtype=np.uint32)
+    dt = np.diff(t)
+    speed = np.abs(tick_delta(enc[:-1], enc[1:])) / cfg.ticks_per_rev / np.where(dt > 0, dt, np.inf)
+    tm = t[1:]
+    fast = speed >= cfg.brake_min_speed_rev_s
+    if fast.sum() < 6:
+        raise AcquisitionError(
+            f"Only {int(fast.sum())} samples above brake_min_speed_rev_s; push the wheel harder.")
+    tf, vf = tm[fast], speed[fast]
+
+    slope, intercept, r2 = _linfit_xy(tf, vf)
+    mid = (vf.max() + vf.min()) / 2
+    hi, lo = vf >= mid, vf < mid
+    s_fast = _linfit_xy(tf[hi], vf[hi])[0] if hi.sum() >= 3 else float("nan")
+    s_slow = _linfit_xy(tf[lo], vf[lo])[0] if lo.sum() >= 3 else float("nan")
+
+    torque = np.array([s.torque_raw for s in samples[1:]], dtype=float)[fast] \
+        if sensor.has_torque else None
+    current = np.array([s.brake_current_raw for s in samples[1:]], dtype=float)[fast]
+    return SpindownReading(
+        slope_rev_s2=slope,
+        r2=r2,
+        slope_fast_rev_s2=s_fast,
+        slope_slow_rev_s2=s_slow,
+        speed_mean_rev_s=float(vf.mean()),
+        speed_span_rev_s=float(np.ptp(vf)),
+        current_mean_raw=float(current.mean()),
+        torque_mean_raw=float(torque.mean()) if torque is not None else float("nan"),
+        n_samples=int(fast.sum()),
+    )
+
+
+def _linfit_xy(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    slope, intercept = np.polyfit(x, y, 1)
+    r2 = float(np.corrcoef(x, y)[0, 1] ** 2) if np.ptp(x) > 0 and np.ptp(y) > 0 else float("nan")
+    return float(slope), float(intercept), r2
