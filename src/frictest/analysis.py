@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
+from .acquisition import rotation_direction
 from .models import Trial, TrialResult, tick_delta
 
 NAN = float("nan")
@@ -48,6 +49,7 @@ def analyze(trial: Trial, cfg: Config) -> TrialResult:
         torque_rest_std_raw=rest_s,
         brake_current_mean_raw=brake_m,
         brake_current_std_raw=brake_s,
+        direction=rotation_direction(trial.encoder, cfg),
     )
 
 

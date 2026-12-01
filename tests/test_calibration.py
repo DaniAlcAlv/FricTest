@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -523,3 +525,190 @@ def test_zero_offset_to_nm_converts_counts_away_from_midscale():
     # the real rig's 2340 counts, 292 off midscale
     assert calibration.zero_offset_to_nm(cfg, 2340.0, k) == pytest.approx(292 * k)
     assert calibration.zero_offset_to_nm(cfg, 2048 - 292, k) == pytest.approx(292 * k)
+
+
+# ---------------------------------------------------- interleaved baseline / speed window
+
+def _spin(u, t, slope, ascending=True, speed=1.5):
+    return calibration.SpindownPoint(
+        setpoint_raw=u, current_mean_raw=float(u) / 16, slope_rev_s2=slope, r2=0.999,
+        slope_fast_rev_s2=slope, slope_slow_rev_s2=slope, speed_mean_rev_s=speed,
+        speed_span_rev_s=1.0, ascending=ascending, t_s=t, torque_raw_mean=2048.0)
+
+
+def test_baseline_drift_is_fitted_not_averaged():
+    ref = [_spin(0, 0.0, -0.20), _spin(0, 100.0, -0.30)]
+    at, drift = calibration.baseline_drift(ref)
+    assert drift == pytest.approx(-0.001)
+    assert at(0.0) == pytest.approx(-0.20)
+    assert at(50.0) == pytest.approx(-0.25)       # interpolated, not the -0.25 mean everywhere
+    assert at(100.0) == pytest.approx(-0.30)
+
+
+def test_baseline_drift_degrades_to_the_mean_with_one_run():
+    at, drift = calibration.baseline_drift([_spin(0, 0.0, -0.26)])
+    assert drift == 0.0
+    assert at(0.0) == at(999.0) == pytest.approx(-0.26)
+
+
+def test_drifting_baseline_no_longer_leaks_into_brake_torque():
+    """A drifting rig with the brake OFF the whole time must report zero brake torque."""
+    J = 6.4e-4
+    # every run is brake-off, but the bearing slows steadily: a constant baseline would call
+    # the early runs negative-torque and the late runs positive, which is what the real sweep did
+    spins = [_spin(0, t, -0.20 - 0.001 * t) for t in (0.0, 40.0, 80.0, 120.0)]
+    pts = calibration.spindown_to_brake_points(spins, J)
+    assert max(abs(p.torque_nm) for p in pts) < 1e-12
+
+    # the old constant-baseline behaviour, for contrast
+    at, _ = calibration.baseline_drift([spins[0], spins[-1]])
+    const = (spins[0].slope_rev_s2 + spins[-1].slope_rev_s2) / 2
+    leak = J * 2 * 3.141592653589793 * abs(const - spins[0].slope_rev_s2)
+    assert leak > 2e-4        # ~0.24 mN*m of pure artefact, the size of the real drift
+
+
+def test_spindown_order_interleaves_baselines():
+    from frictest.cli import _spindown_order
+    cfg = replace(Config(), brake_setpoints_raw=(0, 4000, 8000, 12000), spindown_baseline_every=2)
+    order = _spindown_order(cfg)
+    assert order[0] == (0, True) and order[-1][0] == 0
+    # a baseline at least every `every` non-zero points, never two setpoints adrift
+    gap, worst = 0, 0
+    for u, _ in order:
+        gap = 0 if u == 0 else gap + 1
+        worst = max(worst, gap)
+    assert worst <= cfg.spindown_baseline_every
+    assert sum(1 for u, _ in order if u == 0) >= 3      # start, middle, end
+    assert [u for u, _ in order if u != 0] == [4000, 8000, 12000, 8000, 4000]
+
+
+def test_max_safe_mass_is_derated_by_prestress():
+    cfg = Config()
+    plain = calibration.max_safe_mass_kg(cfg)
+    assert plain * 1000 == pytest.approx(73.1, abs=0.5)
+    # the real rig's 292-count offset, at the scale the brake sweep implies
+    pre = calibration.zero_offset_to_nm(cfg, 2340.4, 1.007e-4)
+    derated = calibration.max_safe_mass_kg(cfg, pre)
+    assert derated < plain
+    assert derated * 1000 == pytest.approx(35, abs=1)
+    # the configured 50 g point does NOT fit under that assumption
+    assert max(cfg.cal_masses_kg) > derated
+    # sign must not matter, and it never goes negative
+    assert calibration.max_safe_mass_kg(cfg, -pre) == pytest.approx(derated)
+    assert calibration.max_safe_mass_kg(cfg, 10.0) == 0.0
+
+
+def test_max_safe_mass_unchanged_when_the_mount_is_clean():
+    cfg = Config()
+    assert calibration.max_safe_mass_kg(cfg, 0.0) == calibration.max_safe_mass_kg(cfg)
+
+
+# ------------------------------------------------------------------- compare-wheels
+
+def _block(J, setpoints, tau_b=0.02, t0=0.0, drift=0.0, direction=1):
+    """Synthetic coast-downs for a wheel of inertia J under known brake torques."""
+    out, t = [], t0
+    a0 = -0.26                                   # brake-off decay, rev/s^2
+    for u in setpoints:
+        base = a0 - drift * t
+        slope = base if u == 0 else base - (tau_b * u / 16000) / (J * 2 * np.pi)
+        out.append(_spin(u, t, slope, speed=1.5))
+        out[-1] = replace(out[-1], direction=direction)
+        t += 10.0
+    return out
+
+
+def test_compare_wheels_recovers_the_inertia_ratio():
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 12000, 16000]
+    cmp_ = calibration.compare_wheels(_block(JA, sp), _block(JB, sp, t0=100.0), JA, JB, cfg)
+    assert cmp_.ratio_measured == pytest.approx(JB / JA, rel=1e-6)
+    assert cmp_.disagreement_pct == pytest.approx(0.0, abs=1e-6)
+    assert cmp_.valid
+
+
+def test_compare_wheels_catches_a_wrong_cad_value():
+    """The whole point: if CAD lies about a wheel, this must fail."""
+    cfg = Config()
+    JA, JB_true = 6.40766e-4, 1.28e-3
+    JB_claimed = JB_true * 1.10                 # CAD overstates wheel B by 10%
+    cmp_ = calibration.compare_wheels(
+        _block(JA, [0, 8000, 16000]), _block(JB_true, [0, 8000, 16000], t0=100.0),
+        JA, JB_claimed, cfg)
+    assert not cmp_.valid
+    assert cmp_.disagreement_pct == pytest.approx(100 * (1 - 1 / 1.10), abs=0.2)
+    assert any("disagrees with CAD" in f for f in cmp_.failures)
+
+
+def test_compare_wheels_is_immune_to_different_bearing_friction():
+    """Wheel B is heavier, so it drags more. The brake-difference must cancel that."""
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 16000]
+    a = _block(JA, sp)
+    b = [replace(s, slope_rev_s2=s.slope_rev_s2 - 0.05) for s in _block(JB, sp, t0=100.0)]
+    cmp_ = calibration.compare_wheels(a, b, JA, JB, cfg)
+    assert cmp_.ratio_measured == pytest.approx(JB / JA, rel=1e-6)
+    assert cmp_.valid
+
+
+def test_compare_wheels_rejects_mixed_rotation_directions():
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 16000]
+    cmp_ = calibration.compare_wheels(
+        _block(JA, sp), _block(JB, sp, t0=100.0, direction=-1), JA, JB, cfg)
+    assert not cmp_.valid
+    assert any("same way" in f for f in cmp_.failures)
+
+
+def test_compare_wheels_corrects_baseline_drift_per_block():
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 12000, 16000, 0]
+    cmp_ = calibration.compare_wheels(
+        _block(JA, sp, drift=3e-4), _block(JB, sp, t0=100.0, drift=3e-4), JA, JB, cfg)
+    assert cmp_.ratio_measured == pytest.approx(JB / JA, rel=0.02)
+
+
+def test_compare_wheels_catches_a_mistyped_inertia_before_blaming_cad():
+    """A decimal slip must be reported as a typo, not as a CAD disagreement."""
+    cfg = Config()
+    JA, JB_true = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 16000]
+    cmp_ = calibration.compare_wheels(
+        _block(JA, sp), _block(JB_true, sp, t0=100.0),
+        JA, JB_true * 10, cfg,                      # 1.28e-2 typed for 1.28e-3
+        mass_a_kg=0.125, mass_b_kg=0.260,
+        radius_a_m=cfg.load_radius_m, radius_b_m=cfg.load_radius_m)
+    assert not cmp_.valid
+    assert cmp_.shape_factor_b > 1.2
+    assert any("not a physical wheel" in f for f in cmp_.failures)
+
+
+def test_compare_wheels_records_provenance():
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 16000]
+    cmp_ = calibration.compare_wheels(
+        _block(JA, sp), _block(JB, sp, t0=100.0), JA, JB, cfg,
+        mass_a_kg=0.125, mass_b_kg=0.260,
+        radius_a_m=cfg.load_radius_m, radius_b_m=cfg.load_radius_m,
+        label_a="stock", label_b="heavy rim")
+    assert (cmp_.label_a, cmp_.label_b) == ("stock", "heavy rim")
+    assert cmp_.mass_b_kg == 0.260
+    assert cmp_.shape_factor_a == pytest.approx(0.826, abs=0.01)
+    assert 0.5 < cmp_.shape_factor_b < 1.0
+    assert cmp_.valid
+
+
+def test_compare_wheels_still_works_with_no_mass_given():
+    """Mass is optional: it is provenance, never an input to the ratio."""
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 16000]
+    cmp_ = calibration.compare_wheels(_block(JA, sp), _block(JB, sp, t0=100.0), JA, JB, cfg)
+    assert np.isnan(cmp_.shape_factor_b) and np.isnan(cmp_.mass_b_kg)
+    assert cmp_.ratio_measured == pytest.approx(JB / JA, rel=1e-6)
+    assert cmp_.valid

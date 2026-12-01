@@ -164,3 +164,30 @@ def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,
     if show:
         plt.show()
     plt.close(fig)
+
+
+def print_wheel_comparison(cmp_) -> None:
+    """Measured versus CAD inertia ratio for two wheels."""
+    def _wheel(tag, label, j, m, f):
+        mass = "mass not given" if math.isnan(m) else f"{m * 1000:.1f} g"
+        shape = "" if math.isnan(f) else f", J/(m R^2) = {f:.2f}"
+        print(f"Wheel {tag} ({label}):")
+        print(f"  J (CAD):             {j:.5g} kg*m^2   [{mass}{shape}]")
+
+    print("\n=== Wheel comparison ===")
+    _wheel("A", cmp_.label_a or "unnamed", cmp_.inertia_a_kg_m2,
+           cmp_.mass_a_kg, cmp_.shape_factor_a)
+    _wheel("B", cmp_.label_b or "unnamed", cmp_.inertia_b_kg_m2,
+           cmp_.mass_b_kg, cmp_.shape_factor_b)
+    print(f"Shared setpoints:      {cmp_.n_pairs}  {list(cmp_.setpoints)}")
+    print(f"Ratio J_b/J_a  CAD:    {cmp_.ratio_cad:.4f}")
+    if math.isnan(cmp_.ratio_measured):
+        print("Ratio J_b/J_a  measured: not enough shared setpoints")
+    else:
+        sd = "" if math.isnan(cmp_.ratio_sd) else f" +/- {cmp_.ratio_sd:.4f}"
+        print(f"Ratio J_b/J_a  measured: {cmp_.ratio_measured:.4f}{sd} "
+              f"({cmp_.disagreement_pct:.1f}% from CAD)")
+    _print_verdict(cmp_)
+    print("\nThis tests the CAD models against the rig's own dynamics. It gives no absolute")
+    print("inertia and no sensor scale -- the torque sensor takes no part in it. Agreement means")
+    print("the two CAD models are consistent with each other and with how the wheel decelerates.")

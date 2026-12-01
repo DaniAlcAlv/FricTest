@@ -1,5 +1,6 @@
 """Command-line entry point: wires hardware, acquisition, analysis, storage, report."""
 import argparse
+import numpy as np
 import platform
 import socket
 import time
@@ -7,6 +8,7 @@ from datetime import datetime
 from importlib.metadata import version
 import threading
 from dataclasses import replace
+from pathlib import Path
 
 from . import analysis, calibration, report, selftest
 from .acquisition import record_brake_window, record_spindown, record_static, record_trial
@@ -54,7 +56,7 @@ def run(cfg, sensor, store, show_plot=True, on_ready=None):
 # ------------------------------------------------------------------ torque sensor calibration
 
 
-def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True):
+def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True, zero_raw=None):
     """Static dead-weight calibration: tau = m*g*R against the raw reading.
 
     The RTS-10 is a reaction sensor in the brake's ground path, so a hanging mass only
@@ -91,10 +93,37 @@ def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True):
         print(f"  {mass_kg * 1000:6.1f} g -> {tau:9.5f} N*m   raw {r.torque_mean_raw:8.1f} "
               f"+/- {r.torque_std_raw:.1f}{flag}")
 
+    def provisional_limit_kg() -> float | None:
+        """Re-derate the mass ceiling from the k the run has measured so far.
+
+        The ceiling needs k; k is what this run produces. That circle is broken by climbing the
+        masses in order: once two unslipped points exist, they fit a provisional k, which turns
+        the measured pre-stress into N*m and bounds the masses still to come.
+        """
+        good = [p for p in points if not p.slipped]
+        if len(good) < 2 or zero_raw is None:
+            return None
+        k = np.polyfit([p.raw_mean for p in good], [p.torque_nm for p in good], 1)[0]
+        if not np.isfinite(k) or k == 0:
+            return None
+        return calibration.max_safe_mass_kg(
+            cfg, calibration.zero_offset_to_nm(cfg, zero_raw, k))
+
     try:
         masses = sorted(cfg.cal_masses_kg)
         point(0.0, True)                                   # zero before
         for m in masses:
+            bound = provisional_limit_kg()
+            if bound is not None and m > bound:
+                raise SystemExit(
+                    f"\nStopping before the {m * 1000:.0f} g point. The {len(points)} points so "
+                    f"far imply the assembly pre-stress already uses enough of the sensor's "
+                    f"budget that {m * 1000:.0f} g would pass "
+                    f"{cfg.torque_safety_fraction_fs:.0%} of full scale; the ceiling is now "
+                    f"{bound * 1000:.0f} g.\nRe-seat the mount to reduce the pre-stress, or drop "
+                    f"the heavier masses from cal_masses_kg. The points already taken are good "
+                    f"and a calibration fitted from them is still valid, just over a shorter "
+                    f"span.")
             point(m, True)                                 # ascending leg
         point(0.0, True)                                   # zero at the turnaround
         for m in reversed(masses):
@@ -205,20 +234,98 @@ def record_spindowns(cfg, sensor, on_ready=None, max_raw=None):
                 slope_fast_rev_s2=r.slope_fast_rev_s2, slope_slow_rev_s2=r.slope_slow_rev_s2,
                 speed_mean_rev_s=r.speed_mean_rev_s, speed_span_rev_s=r.speed_span_rev_s,
                 ascending=ascending, t_s=time.perf_counter() - t0,
-                torque_raw_mean=r.torque_mean_raw))
+                torque_raw_mean=r.torque_mean_raw, direction=r.direction))
             flag = "" if r.r2 >= cfg.spindown_min_r2 else "   <- not a straight decay"
             print(f"  slope {r.slope_rev_s2:+.4f} rev/s^2   R2 {r.r2:.4f}   "
                   f"current {r.current_mean_raw:.1f}{flag}")
 
     try:
-        setpoints = sorted(set(cfg.brake_setpoints_raw))
-        for u in setpoints:
-            point(u, True)
-        for u in reversed(setpoints[:-1]):
-            point(u, False)
+        for u, ascending in _spindown_order(cfg):
+            point(u, ascending)
     finally:
         sensor.set_brake(0)
     return spins
+
+
+def _report_baseline_drift(cfg, spins) -> None:
+    """Say how far the brake-off baseline wandered, and whether it was fitted out or not."""
+    ref = [s for s in spins if s.setpoint_raw == 0]
+    _, drift = calibration.baseline_drift(ref)
+    span = max((s.t_s for s in spins), default=0.0) - min((s.t_s for s in spins), default=0.0)
+    if len(ref) < 2 or span <= 0:
+        print("\nOnly one brake-off run: baseline drift cannot be measured, let alone "
+              "subtracted. Raise spindown_baseline_every coverage before trusting the scale.")
+        return
+    total = abs(drift) * span
+    a0 = abs(sum(s.slope_rev_s2 for s in ref) / len(ref))
+    frac = total / a0 if a0 else 0.0
+    print(f"\nBrake-off baseline: {len(ref)} runs over {span:.0f} s, drift "
+          f"{drift:+.3e} rev/s^2 per s ({total:.4f} rev/s^2 total, {frac:.1%} of the brake-off "
+          "decay). Fitted and subtracted per point.")
+    if frac > cfg.spindown_max_baseline_drift_frac:
+        print(f"  WARNING: that is above spindown_max_baseline_drift_frac "
+              f"({cfg.spindown_max_baseline_drift_frac:.0%}). Something other than the brake is "
+              "changing during the sweep -- bearing warming, or something rubbing. The linear "
+              "correction is a patch, not a fix; re-run after the rig has settled.")
+
+
+def _report_direction(cfg, spins) -> None:
+    """Which way the wheel was pushed. Mixed directions average two rigs into one curve."""
+    if not cfg.warn_on_mixed_direction:
+        return
+    fwd = sum(1 for s in spins if s.direction > 0)
+    rev = sum(1 for s in spins if s.direction < 0)
+    if fwd and rev:
+        print(f"\nWARNING: mixed rotation directions ({fwd} forward, {rev} reverse). Bearing "
+              "drag, brake drag and the reaction sensor's sign can all differ by direction, so "
+              "this sweep averages two rigs into one curve (assumption 12). Push the same way "
+              "every time, or split the analysis by direction.")
+    elif fwd or rev:
+        print(f"Rotation: all {fwd or rev} coast-downs {'forward' if fwd else 'reverse'}. "
+              "Calibrate and measure in this same direction.")
+
+
+def _report_speed_balance(cfg, spins) -> None:
+    """Up-versus-down mean speed. A gap here confounds hysteresis with speed dependence."""
+    ok = [s for s in spins if s.speed_mean_rev_s == s.speed_mean_rev_s]   # drop NaN
+    up = [s.speed_mean_rev_s for s in ok if s.ascending]
+    dn = [s.speed_mean_rev_s for s in ok if not s.ascending]
+    if not up or not dn:
+        return
+    gap = abs(sum(up) / len(up) - sum(dn) / len(dn))
+    print(f"Speed balance: ascending {sum(up) / len(up):.2f} rev/s, descending "
+          f"{sum(dn) / len(dn):.2f} rev/s (gap {gap:.2f}).")
+    if gap > cfg.spindown_max_speed_mismatch_rev_s:
+        print(f"  WARNING: gap exceeds spindown_max_speed_mismatch_rev_s "
+              f"({cfg.spindown_max_speed_mismatch_rev_s}). Direction and speed are confounded, "
+              "so the reported hysteresis and speed sensitivity cannot be separated.")
+
+
+def _spindown_order(cfg) -> list[tuple[int, bool]]:
+    """Sweep order with brake-off runs interleaved through it, not only at the ends.
+
+    A baseline at each end can tell you only that the rig drifted, never by how much at any
+    point in between -- so the drift cannot be subtracted, and assumption 10 either passes or
+    kills the sweep. Sampling it every `spindown_baseline_every` setpoints turns it into a
+    correction that `spindown_to_brake_points` fits out.
+    """
+    setpoints = sorted(set(cfg.brake_setpoints_raw))
+    nonzero = [u for u in setpoints if u != 0]
+    if not nonzero:
+        return [(0, True)]
+    sweep = [(u, True) for u in nonzero] + [(u, False) for u in reversed(nonzero[:-1])]
+    every = max(1, cfg.spindown_baseline_every)
+
+    order, since = [(0, True)], 0
+    for u, ascending in sweep:
+        order.append((u, ascending))
+        since += 1
+        if since >= every:
+            order.append((0, ascending))
+            since = 0
+    if order[-1][0] != 0:
+        order.append((0, False))
+    return order
 
 
 def run_spindown_calibration(cfg, sensor, store, inertia_kg_m2, spins=None, zero_offset_nm=0.0,
@@ -233,6 +340,9 @@ def run_spindown_calibration(cfg, sensor, store, inertia_kg_m2, spins=None, zero
     if bad:
         print(f"\nWarning: {len(bad)} of {len(spins)} coast-downs were not straight "
               f"(R2 < {cfg.spindown_min_r2}); the brake may be grabbing or the push was too soft.")
+    _report_baseline_drift(cfg, spins)
+    _report_speed_balance(cfg, spins)
+    _report_direction(cfg, spins)
 
     points = calibration.spindown_to_brake_points(spins, inertia_kg_m2)
     cal = calibration.fit_brake_calibration(points, cfg, zero_offset_nm)
@@ -249,9 +359,27 @@ def run_spindown_calibration(cfg, sensor, store, inertia_kg_m2, spins=None, zero
 # ------------------------------------------------------------------ argument parsing
 
 
+def _output_dir(a) -> str:
+    """Where this run writes. A simulated run is ALWAYS nested under `sim/`.
+
+    `calibrate-torque` and `calibrate-brake` write their fitted calibration to the TOP of the
+    output directory, where `load_calibration` later reads it. So a simulated dry run against
+    the default `--out` silently overwrites the real rig's calibration with fiction -- and
+    fiction that is `valid: true`, because the simulator is perfect. Nesting makes that
+    impossible without anyone having to remember a flag.
+    """
+    out = a.out
+    if getattr(a, "simulate", False):
+        out = str(Path(out) / "sim")
+    return out
+
+
 def _add_common(p, d):
     p.add_argument("--port", default=d.port, help="serial port, or \"auto\" (default) to detect")
-    p.add_argument("--out", default=d.output_dir)
+    p.add_argument("--out", default=d.output_dir,
+                   help="output directory (default: %(default)s). With --simulate, output is "
+                        "nested under <out>/sim so simulated runs can never overwrite real "
+                        "calibrations.")
     p.add_argument("--simulate", action="store_true", help="use a simulated wheel (no hardware)")
     p.add_argument("--no-plot", action="store_true")
 
@@ -302,6 +430,33 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
                          "(default: the CAD value in config)")
     br.add_argument("--repeats", type=int, default=d.spindown_repeats,
                     help="coast-downs averaged per setpoint in the spin-down method")
+
+    cw = sub.add_parser("compare-wheels", help="validate the CAD inertias of two wheels against "
+                                               "the rig's own dynamics (no masses, no sensor)")
+    cw.add_argument("--inertia-a", type=float, default=d.wheel_inertia_kg_m2,
+                    help="CAD inertia of the wheel currently fitted [kg*m^2]")
+    cw.add_argument("--inertia-b", type=float, required=True,
+                    help="CAD inertia of the second (heavier) wheel [kg*m^2]. This cannot be "
+                         "derived from a mass -- J depends on how the mass is distributed, not "
+                         "how much there is (docs/calibration.md section 3).")
+    cw.add_argument("--mass-b-g", type=float, default=None,
+                    help="mass of the second wheel [g]. Optional and unused by the maths; it is "
+                         "recorded for provenance and sanity-checks the inertia via J/(m R^2).")
+    cw.add_argument("--radius-b-mm", type=float, default=None,
+                    help="radius of the second wheel [mm] if it differs from wheel A; only used "
+                         "for that sanity check (default: the configured load radius)")
+    cw.add_argument("--label-a", default="", help="name for wheel A, recorded in the result")
+    cw.add_argument("--label-b", default="", help="name for wheel B, recorded in the result")
+    cw.add_argument("--setpoints", type=int, nargs="+", default=list(d.wheel_compare_setpoints_raw),
+                    help="brake setpoints; 0 is always included as the baseline")
+    cw.add_argument("--blocks", type=int, default=2,
+                    help="A/B block pairs. More blocks means more wheel swaps but less chance "
+                         "that brake drift is mistaken for an inertia difference.")
+    cw.add_argument("--repeats", type=int, default=d.spindown_repeats, dest="cw_repeats",
+                    help="coast-downs per setpoint within a block")
+    _add_common(cw, d)
+    cw.add_argument("--allow-brake", action="store_true",
+                    help="required: this drives the brake")
     return p
 
 
@@ -326,8 +481,11 @@ def main(argv=None):
 
     d = Config()
     a = _parse(sys.argv[1:] if argv is None else argv, d)
-    cfg = replace(d, port=a.port, output_dir=a.out)
+    cfg = replace(d, port=a.port, output_dir=_output_dir(a))
     show_plot = not a.no_plot
+    if getattr(a, "simulate", False):
+        print(f"SIMULATED run -- writing to {cfg.output_dir}, not {a.out}. "
+              "Nothing here is a measurement of the real rig.")
 
     if a.command == "run":
         cfg = replace(cfg, n_trials=a.trials, sample_period_s=a.period_ms / 1000)
@@ -376,9 +534,22 @@ def main(argv=None):
         store = CsvStore(cfg.output_dir)
         sensor = _open_sensor(a, cfg, allow_brake=True, **_sim_calibration_kwargs())
         with sensor:
-            _gate_assembly_zero(sensor, cfg)
+            zero_raw = _gate_assembly_zero(sensor, cfg)
             prompt = (_sim_prompt(sensor, cfg) if a.simulate else _operator_prompt)
-            run_torque_calibration(cfg, sensor, store, prompt, show_plot=show_plot)
+            run_torque_calibration(cfg, sensor, store, prompt, show_plot=show_plot,
+                                   zero_raw=zero_raw)
+        return
+
+    if a.command == "compare-wheels":
+        cfg = replace(cfg, brake_setpoints_raw=tuple(sorted(set(a.setpoints) | {0})),
+                      spindown_repeats=a.cw_repeats)
+        store = CsvStore(cfg.output_dir)
+        sensor = _open_sensor(a, cfg, allow_brake=True, **_sim_calibration_kwargs())
+        with sensor:
+            _gate_assembly_zero(sensor, cfg, load_calibration(cfg.output_dir, "torque"))
+            on_ready = (lambda: threading.Timer(0.3, sensor.push).start()) if a.simulate else None
+            prompt = (lambda _m: None) if a.simulate else (lambda m: input(f"{m} "))
+            run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=on_ready)
         return
 
     if a.command == "calibrate-brake":
@@ -426,6 +597,39 @@ def main(argv=None):
 def _resolve_inertia(a, cfg) -> float | None:
     """Wheel inertia: --inertia if given, else the CAD value in the config."""
     return a.inertia if a.inertia is not None else cfg.wheel_inertia_kg_m2
+
+
+def run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=None):
+    """Alternate between two wheels, measuring J_b/J_a against the same brake torques.
+
+    Blocks are INTERLEAVED (A, B, A, B...) on purpose. The brake on this rig failed its own
+    repeatability check, so running all of A and then all of B would let brake drift pose as an
+    inertia difference -- the one thing this command exists to measure.
+    """
+    store.save_config(cfg)
+    store.save_session(_session_meta(sensor))
+    spins = {"A": [], "B": []}
+    for block in range(a.blocks):
+        for wheel, j in (("A", a.inertia_a), ("B", a.inertia_b)):
+            prompt(f"\nBlock {block + 1}/{a.blocks}, wheel {wheel} "
+                   f"(J = {j:.5g} kg*m^2): fit this wheel, then press Enter.")
+            if a.simulate:
+                sensor.inertia_kg_m2 = j      # the "swap", for a dry run
+            spins[wheel] += record_spindowns(cfg, sensor, on_ready=on_ready)
+
+    for w in ("A", "B"):
+        _report_direction(cfg, spins[w])
+    cmp_ = calibration.compare_wheels(
+        spins["A"], spins["B"], a.inertia_a, a.inertia_b, cfg,
+        mass_a_kg=cfg.wheel_mass_kg or float("nan"),
+        mass_b_kg=(a.mass_b_g / 1000) if a.mass_b_g else float("nan"),
+        radius_a_m=cfg.load_radius_m,
+        radius_b_m=(a.radius_b_mm / 1000) if a.radius_b_mm else cfg.load_radius_m,
+        label_a=a.label_a or "wheel A (config)", label_b=a.label_b or "wheel B")
+    report.print_wheel_comparison(cmp_)
+    store.save_calibration(cmp_, "wheel_comparison")
+    print(f"\nData saved to {store.dir}")
+    return cmp_
 
 
 def _run_both_methods(cfg, sensor, store, torque_cal, inertia, on_ready=None, show_plot=True,

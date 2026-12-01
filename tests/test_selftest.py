@@ -2,6 +2,7 @@
 import pytest
 
 from dataclasses import replace
+from pathlib import Path
 
 from frictest import selftest
 from frictest.config import Config
@@ -125,3 +126,27 @@ def test_gate_limit_is_symmetric():
         with pytest.raises(selftest.AssemblyError):
             selftest.gate_torque_zero(_FakeSensor(cfg.torque_zero_count + sign * (lim + 1)),
                                       cfg, 0.01)
+
+
+# ------------------------------------------- simulated runs must never touch real calibrations
+
+def test_simulate_nests_output_under_sim():
+    from frictest.cli import _output_dir
+
+    class A:
+        out, simulate = "data", True
+    assert _output_dir(A()) == str(Path("data") / "sim")
+
+    class B:
+        out, simulate = "data", False
+    assert _output_dir(B()) == "data"
+
+    # an explicit --out is still nested: the flag chooses the root, not the escape hatch
+    class C:
+        out, simulate = "/tmp/scratch", True
+    assert _output_dir(C()).endswith(str(Path("sim")))
+
+    # a command with no --simulate flag at all must not crash
+    class D:
+        out = "data"
+    assert _output_dir(D()) == "data"

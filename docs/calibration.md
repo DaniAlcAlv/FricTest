@@ -589,7 +589,65 @@ From the assembly document, repeated here because it bears on calibration, not j
 | 8 | Remanence is avoided by always approaching from zero current | up/down gap > `brake_max_hysteresis_pct` |
 | 8b | ~~The brake has one usable gain~~ — **false for the B1**, which is convex across the whole reachable range; the calibration returns a curve | a degree > 1 curve fit, reported as a note |
 | 9 | Wheel does not slip during a static point | encoder moves more than `stop_max_ticks` |
-| 10 | Nothing but the brake changes between the paired coast-downs (§9) | brake-off slope differs between the start and end of a sweep; coast-down R2 below `spindown_min_r2` |
+| 10 | Nothing but the brake changes between the paired coast-downs (§9) | brake-off slope drifts across the sweep beyond `spindown_max_baseline_drift_frac` (**observed 2026-11-30**; now interleaved and fitted out); coast-down R2 below `spindown_min_r2` |
+| 11 | Every coast-down is fitted over the same speed band, so sweep direction and speed are not confounded | ascending-vs-descending mean speed gap above `spindown_max_speed_mismatch_rev_s` (**observed 2026-11-30: 24 %**, which made assumptions 6 and 8 inseparable) |
+| 12 | The rig behaves the same whichever way the wheel turns | coast-downs in opposite directions giving different slopes, or a sensor deflection of opposite sign; `direction` is now recorded per trial and per coast-down, and a mixed sweep warns |
+
+### Assumption 12 — Rotation direction does not matter
+
+Every speed in this project is an absolute value: `analysis.velocity`, `_wait_for_push` and
+`record_spindown` all take `abs(tick_delta(...))`. The wheel is pushed by hand, so direction is
+not controlled either. The result is that **direction was neither constrained nor recorded** — the
+assumption was invisible rather than tested, which is the worst state for an assumption to be in.
+
+It is not obviously true. Bearing drag can differ by direction if a race is loaded unevenly or a
+seal drags. The reaction sensor is bidirectional about its zero, so the *sign* of its deflection
+flips, and with a pre-stressed mount the two directions sit on opposite sides of the pre-stress —
+different parts of the sensor's curve, and only one of them is where the calibration was fitted
+(§3). A sweep that mixes directions averages two rigs into one curve.
+
+`rotation_direction()` now records `+1`/`-1` on every `TrialResult` and `SpindownPoint`. Nothing
+downstream consumes it — the fits still work in absolute speed — so this changes no result. It
+exists so the assumption can be checked at all, and so a mixed sweep says so out loud.
+
+**Falsified by:** pushing the wheel one way for a block of coast-downs and the other way for a
+second block, then comparing the brake-off slopes. A difference beyond the run-to-run scatter
+means direction has to become part of the procedure, not an accident of how the operator pushed.
+
+---
+
+## 10. Comparing two wheels: validating the CAD inertias
+
+`frictest compare-wheels` swaps between two wheels of known CAD inertia and measures the ratio
+dynamically. With the brake torque the same for both,
+
+```
+(J_a + J_fixed) · Δα_a(u)  =  τ_b(u)  =  (J_b + J_fixed) · Δα_b(u)
+          ⇒   J_b / J_a  ≈  Δα_a(u) / Δα_b(u)
+```
+
+Because each wheel's own brake-off run is subtracted inside its own block, **the friction term
+cancels per wheel**. A heavier wheel loads the bearing harder and drags more; that drag never
+reaches the result. This is what makes comparing wheels of different mass legitimate.
+
+### What it gives, and what it cannot
+
+It measures a **ratio**, nothing absolute. The torque sensor takes no part, so no absolute torque
+enters and `k` is untouched. It tests one thing: *are the two CAD models consistent with how the
+rig actually decelerates?* Simulation at the rig's measured 2.4 % trial scatter puts the
+resolution at **≈1.1 % with 10 repeats per setpoint**, so `wheel_compare_tol_pct` defaults to 3 %.
+
+It cannot measure `J_fixed` (brake rotor, shaft, encoder). Solving the same pair for it is
+catastrophic cancellation — `J_fixed` is ~0.02 % of the wheel, and simulation puts the 1σ spread
+at **265–539× the value itself**. The B1 datasheet (11 × 10⁻⁷ lb·in·s²) already bounds it as
+negligible, so the code ignores it rather than fitting it.
+
+### Why the blocks interleave
+
+Blocks run A, B, A, B… rather than all of A then all of B. The brake failed its own repeatability
+check on 2026-11-30, and `τ_b(u)` being equal across blocks is the method's load-bearing
+assumption. Grouping the blocks would let brake drift pose as an inertia difference — precisely
+the quantity being measured. `--blocks` trades wheel swaps against that risk.
 
 ---
 
@@ -645,8 +703,22 @@ remaining curvature to the brake. Without that correction, viscous bearing drag 
 as a speed-dependent brake — a false failure of assumption 6.
 
 **Falsified by:** repeating the brake-off run at the start and end of the sweep. A changed slope
-means the bearing warmed, the wheel was touched, or something is rubbing; the sweep is then not
-self-consistent and no amount of fitting repairs it.
+means the bearing warmed, the wheel was touched, or something is rubbing.
+
+**This assumption failed on the 2026-11-30 sweep.** The brake-off baseline moved by 1.127 mN·m
+over 116 s — both start runs negative, both end runs positive, so systematic rather than scatter.
+Against the brake's 0–84 mN·m range that is 1.3 % and tolerable; against the **friction torque the
+instrument exists to measure** (1.045 mN·m) it is **108 %**. The drift was larger than the signal.
+
+Two baselines, one at each end, can detect that but cannot correct it: they give no information
+about the rig's state at any point in between. So the sweep now **interleaves** brake-off runs
+every `spindown_baseline_every` setpoints, and `baseline_drift` fits the brake-off decay as a
+function of time. Each point is referenced to the baseline *at its own timestamp* rather than to
+a constant that is wrong at both ends. With one baseline the fit degrades to the old constant.
+
+This converts drift from a fatal confound into a correction — but only a linear one. Above
+`spindown_max_baseline_drift_frac` the run says so and asks for a settled rig: a linear patch over
+a rig that is genuinely changing is still a patch.
 
 ### Running both: the comparison measures J
 

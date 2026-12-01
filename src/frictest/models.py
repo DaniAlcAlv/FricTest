@@ -40,3 +40,6 @@ class TrialResult:
     torque_rest_std_raw: float
     brake_current_mean_raw: float
     brake_current_std_raw: float
+    # +1 / -1: which way the wheel turned. Every speed in this project is an absolute value, so
+    # nothing downstream uses this -- it is recorded so assumption 12 can be tested at all.
+    direction: int = 0

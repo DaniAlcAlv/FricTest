@@ -29,6 +29,7 @@ pip install -e ".[dev]"
 | `frictest check` | Weight-free hardware self-test | nothing |
 | `frictest calibrate-torque` | Raw counts -> N·m | known masses, `--allow-brake` |
 | `frictest calibrate-brake` | Setpoint -> N·m curve | `--allow-brake`; a torque calibration *or* `--method spindown` |
+| `frictest compare-wheels` | Validates the CAD inertia of two wheels against the rig's own dynamics | a second wheel with a known CAD `J`, `--allow-brake` |
 
 ```powershell
 frictest --trials 5                    # real board, port auto-detected
@@ -38,8 +39,12 @@ frictest --torque off                  # force "no torque sensor" (default: auto
 frictest --help                        # or: frictest <subcommand> --help
 ```
 
+> `--simulate` always writes under `<out>/sim`, never beside real data. Calibration commands save
+> their result to the top of the output directory, where the next run picks it up 
+
 **Recommended order on a new or reassembled rig:** `check` -> `calibrate-torque` ->
-`calibrate-brake` -> `run`.
+`calibrate-brake` -> `run`. `compare-wheels` is optional and independent: it needs no masses and
+no torque calibration, so it can be run at any point to check the CAD inertia.
 
 ### Hardware self-test (no masses needed)
 
@@ -141,6 +146,62 @@ curve without either having to be right about its scale. Theory in
 Results are written to `<name>_calibration.json` in the session folder and to
 `data/<name>_calibration.json` as the current calibration.
 
+### Checking the wheel inertia (no masses, no torque sensor)
+
+```powershell
+frictest compare-wheels --allow-brake --inertia-b 1.28e-3 `
+                        --mass-b-g 260 --label-b "heavy aluminium rim"
+```
+
+Wheel A comes from the config block (`wheel_inertia_kg_m2`, `wheel_mass_kg`), overridable with
+`--inertia-a`. Wheel B is given entirely on the command line, because it is a comparison target
+rather than a property of the rig.
+
+**`--inertia-b` cannot be derived from a weight.** `J` depends on how the mass is distributed,
+not how much there is (§3), so it has to come from CAD or a direct measurement. `--mass-b-g` and
+`--label-b` are optional and take no part in the arithmetic: they are recorded so the saved
+result says *which* wheels were compared, and they let the run sanity-check the inertia through
+`J/(m R²)` — between 0.5 (solid disc) and 1.0 (thin rim) for any real wheel. A decimal slip in
+`--inertia-b` is then reported as a typo instead of being blamed on CAD. Add `--radius-b-mm` if
+the second wheel is a different diameter; it too is only used for that check.
+
+Everything physical this project reports depends on the wheel's moment of inertia `J`, which
+currently comes from CAD and has never been measured. Fit a second wheel of known — and
+preferably quite different — `J`, and the rig measures the ratio for itself. With the brake
+torque the same for both wheels:
+
+```
+(J_a + J_fixed) · Δα_a(u)  =  τ_b(u)  =  (J_b + J_fixed) · Δα_b(u)
+          ⇒   J_b / J_a  ≈  Δα_a(u) / Δα_b(u)
+```
+
+```
+Wheel A (wheel A (config)):
+  J (CAD):             0.00064077 kg*m^2   [125.0 g, J/(m R^2) = 0.83]
+Wheel B (heavy aluminium rim):
+  J (CAD):             0.00128 kg*m^2      [260.0 g, J/(m R^2) = 0.79]
+Ratio J_b/J_a  CAD:      1.9976
+Ratio J_b/J_a  measured: 1.9970 +/- 0.0033 (0.0% from CAD)
+Verdict:                 PASS
+```
+
+Each wheel's own brake-off run is subtracted inside its own block, so **the friction term cancels
+per wheel**. A heavier wheel loads the bearing harder and drags more; none of that reaches the
+result. That is what makes comparing wheels of different mass legitimate.
+
+Blocks run A, B, A, B… rather than all of A then all of B, because `τ_b(u)` being equal across
+blocks is the method's load-bearing assumption — grouping would let brake drift pose as an
+inertia difference, which is the very thing being measured. `--blocks` trades wheel swaps against
+that risk.
+
+**It measures a ratio, nothing absolute.** The torque sensor takes no part, so this does not
+produce `k` and is no substitute for `calibrate-torque`. It resolves roughly **1 %** at 10
+repeats per setpoint (`wheel_compare_tol_pct` defaults to 3 %), which is enough to catch a CAD
+model that is wrong about a wheel. You need CAD for the second wheel to the same standard as the
+first, or a disagreement will not tell you which of the two is at fault. See
+[docs/calibration.md](docs/calibration.md) §10, including why the fixed rotating inertia
+(brake rotor, shaft, encoder) is deliberately not fitted.
+
 Torque sensor: auto-detected at start (noise and rail check); if absent, torque is not recorded (no CSV column, `n/a` in the summary). Register access is read-only. At start the brake load current is read; if it is non-zero the tool asks for permission before writing 0 to `BrakeCurrentSetPoint`, and aborts if the brake still appears active. Physical disconnection can't be detected.
 
 Each session is saved under `data/<timestamp>/` (`session.json` with computer name and board
@@ -173,9 +234,19 @@ implementing `Store`; add metrics in `analysis.py` only.
 - [ ] Validate on the real board: run `frictest check`, then tune the thresholds in `Config`
       (especially `torque_zero_accept` and `torque_min_std_raw`) to what the rig actually reads
 - [ ] Spin-down brake calibration on the real rig (`--method spindown`) — possible **now**, no masses
-- [ ] First real torque calibration (blocked on calibration masses; 5–50 g, **73 g safe ceiling**),
-      then `--method both` to cross-check it and measure the wheel inertia
+- [ ] First real torque calibration (blocked on calibration masses; 5–50 g). The nominal ceiling
+      is **73 g**, but the mount carries a confirmed ~292-count pre-stress, and the sensor is
+      rated on the *total* torque crossing it — so the real ceiling is lower, and how much lower
+      depends on `k`, which is what this calibration produces. The run bootstraps it: it fits a
+      provisional `k` after two points and refuses any mass the measured pre-stress makes unsafe
+- [ ] Re-seat the torque sensor mount. 292 counts is **6x outside the assembly acceptance window**
+      (2000–2096). It biases nothing — every result here is a difference — but it spends sensor
+      budget before the brake applies any, and re-torquing is the cheapest headroom available
+- [ ] Confirm which way a hanging mass moves the reading. It must match the direction the brake
+      drives it (down, on this rig), or `k` is fitted over a span of counts the rig never uses
 - [ ] Set `brake_max_setpoint_raw` from `setpoint_for_torque(safe_torque_limit_nm)` once the first
       real brake calibration exists, so the clamp reflects the measured curve rather than a guess
 - [ ] Report friction in N·m: take the wheel inertia from `--method both`
       (or `calibration.inertia_kg_m2`) and apply it in `analysis.py`
+- [ ] Run `compare-wheels` against a second wheel to validate the CAD inertia to ~1%. Every
+      physical number here scales with `J`, and `J` is currently CAD-only

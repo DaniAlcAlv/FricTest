@@ -205,6 +205,20 @@ def record_brake_window(sensor: WheelSensor, cfg: Config,
     )
 
 
+def rotation_direction(encoder, cfg: Config) -> int:
+    """+1 or -1 from the net encoder travel; 0 if it never moved.
+
+    Direction is thrown away by every speed calculation here (they all take an absolute value),
+    which silently assumes the rig behaves the same both ways -- assumption 12. Recording it is
+    what makes that assumption testable instead of invisible.
+    """
+    enc = np.asarray(encoder, dtype=np.uint32)
+    if len(enc) < 2:
+        return 0
+    net = float(np.sum(tick_delta(enc[:-1], enc[1:])))
+    return 0 if net == 0 else (1 if net > 0 else -1)
+
+
 @dataclass(frozen=True)
 class SpindownReading:
     slope_rev_s2: float
@@ -216,6 +230,7 @@ class SpindownReading:
     current_mean_raw: float
     torque_mean_raw: float        # NaN when there is no torque sensor
     n_samples: int
+    direction: int = 0            # +1/-1, recorded so assumption 12 can be checked
 
 
 def record_spindown(sensor: WheelSensor, cfg: Config,
@@ -248,10 +263,17 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
     dt = np.diff(t)
     speed = np.abs(tick_delta(enc[:-1], enc[1:])) / cfg.ticks_per_rev / np.where(dt > 0, dt, np.inf)
     tm = t[1:]
-    fast = speed >= cfg.brake_min_speed_rev_s
+    # Fit over a FIXED speed band, identical for every coast-down in a sweep. Without an upper
+    # bound a harder push is fitted over faster speeds, so sweep direction and speed become
+    # confounded and viscous drag is indistinguishable from brake hysteresis.
+    lo = max(cfg.spindown_speed_window_rev_s[0], cfg.brake_min_speed_rev_s)
+    hi = cfg.spindown_speed_window_rev_s[1]
+    fast = (speed >= lo) & (speed <= hi)
     if fast.sum() < 6:
         raise AcquisitionError(
-            f"Only {int(fast.sum())} samples above brake_min_speed_rev_s; push the wheel harder.")
+            f"Only {int(fast.sum())} samples in the speed window {lo:.2f}-{hi:.2f} rev/s "
+            f"(peak {speed.max():.2f}). Push the wheel so it coasts through the whole window, "
+            "or widen spindown_speed_window_rev_s.")
     tf, vf = tm[fast], speed[fast]
 
     slope, intercept, r2 = _linfit_xy(tf, vf)
@@ -273,6 +295,7 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
         current_mean_raw=float(current.mean()),
         torque_mean_raw=float(torque.mean()) if torque is not None else float("nan"),
         n_samples=int(fast.sum()),
+        direction=rotation_direction(enc, cfg),
     )
 
 

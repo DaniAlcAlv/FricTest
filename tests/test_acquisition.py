@@ -111,3 +111,35 @@ def test_record_spindown_recovers_brake_torque_without_the_torque_sensor():
     measured = j * 2 * np.pi * (off.slope_rev_s2 - on.slope_rev_s2)
     assert measured == pytest.approx(expected, rel=0.05)
     assert off.r2 > 0.98 and on.r2 > 0.98
+
+
+# ------------------------------------------------------------------ assumption 12: direction
+
+def test_rotation_direction_is_signed_and_wrap_safe():
+    from frictest.acquisition import rotation_direction
+    cfg = Config()
+    assert rotation_direction([0, 10, 20, 30], cfg) == 1
+    assert rotation_direction([30, 20, 10, 0], cfg) == -1
+    assert rotation_direction([100, 100, 100], cfg) == 0
+    assert rotation_direction([5], cfg) == 0
+    # across the uint32 wrap, both ways
+    assert rotation_direction([2**32 - 5, 2**32 - 2, 2], cfg) == 1
+    assert rotation_direction([2, 2**32 - 2, 2**32 - 5], cfg) == -1
+
+
+def test_direction_is_recorded_but_changes_no_result():
+    """Recording direction must not perturb any fitted number -- it is evidence, not input."""
+    import threading
+    from frictest.acquisition import record_spindown
+    out = {}
+    for name, sign in (("fwd", 1.0), ("rev", -1.0)):
+        w = SimulatedWheel(coulomb=0.3, viscous=0.0, push_speed=3.0, inertia_kg_m2=6.4e-4)
+        cfg = Config(sample_period_s=0.002, max_trial_s=20.0)
+        with w:
+            threading.Timer(0.1, w.push, args=(3.0 * sign,)).start()
+            out[name] = record_spindown(w, cfg)
+    assert out["fwd"].direction == 1
+    assert out["rev"].direction == -1
+    # the simulator is direction-symmetric, so the slopes must match: a difference here would
+    # mean direction had leaked into the fit
+    assert out["fwd"].slope_rev_s2 == pytest.approx(out["rev"].slope_rev_s2, rel=0.05)

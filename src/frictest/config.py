@@ -98,6 +98,31 @@ class Config:
     wheel_inertia_kg_m2: float = 1412.65 * 4.5359237e-7      # spin-axis J used by spin-down (1 lb·mm² = 4.5359237×10⁻⁷ kg·m²)
     spindown_repeats: int = 2            # coast-downs averaged per setpoint
     spindown_min_r2: float = 0.98        # a coast-down that is not straight is not a clean decay
+    # Assumption 10 says nothing but the brake changes between the paired coast-downs. On the
+    # 2026-11-30 sweep it did: the brake-off baseline moved 1.13 mN*m over 116 s, which is ~108%
+    # of the whole friction torque being measured. One baseline at each end cannot distinguish
+    # drift from scatter, so re-run brake-off every N setpoints and fit the drift out.
+    spindown_baseline_every: int = 2
+    # Drift across the sweep, as a fraction of the brake-off decay itself. Above this the sweep
+    # is not self-consistent and the fit cannot repair it (docs/calibration.md section 9).
+    spindown_max_baseline_drift_frac: float = 0.10
+    # Fit every coast-down over the SAME speed band, so direction and speed cannot be confounded.
+    # On that same sweep the descending points ran 24% faster than the ascending ones, which makes
+    # remanence hysteresis and speed dependence inseparable (assumptions 6 and 8).
+    spindown_speed_window_rev_s: tuple[float, float] = (0.5, 2.0)
+    spindown_max_speed_mismatch_rev_s: float = 0.25   # up-vs-down mean speed gap worth warning on
+    # Assumption 12: the rig behaves the same whichever way the wheel turns. Every speed here is
+    # an absolute value and the operator pushes by hand, so direction is neither controlled nor,
+    # until now, recorded -- the assumption was invisible rather than tested. Bearing drag, brake
+    # drag and the reaction sensor's sign can all differ by direction. Mixing directions within
+    # one sweep silently averages the two.
+    warn_on_mixed_direction: bool = True
+    # --- compare-wheels: validate the CAD inertias dynamically (docs/calibration.md section 10)
+    # Swapping in a wheel of known, different J and repeating the brake-difference measurement
+    # tests J_b/J_a against CAD. It gives no absolute scale -- the sensor is not involved -- but
+    # it is the only check that puts a number on "is the CAD model right about this wheel?".
+    wheel_compare_setpoints_raw: tuple[int, ...] = (0, 8000, 12000, 16000)
+    wheel_compare_tol_pct: float = 3.0   # simulation: ~1.1% resolvable at 10 repeats per point
     # Cross-check between the two methods (fit of sensor torque against measured deceleration).
     compare_min_shape_r2: float = 0.99   # scale-free: do both methods see the same curve?
     compare_max_inertia_ratio: float = 2.0   # beyond this, the geometric J estimate was way off

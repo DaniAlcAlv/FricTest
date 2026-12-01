@@ -32,10 +32,18 @@ def torque_from_mass(mass_kg: float, cfg: Config) -> float:
     return mass_kg * cfg.gravity_m_s2 * cfg.load_radius_m
 
 
-def max_safe_mass_kg(cfg: Config) -> float:
-    """Heaviest mass that keeps the sensor within torque_safety_fraction_fs of full scale."""
-    return (cfg.torque_full_scale_nm * cfg.torque_safety_fraction_fs
-            / (cfg.gravity_m_s2 * cfg.load_radius_m))
+def max_safe_mass_kg(cfg: Config, zero_offset_nm: float = 0.0) -> float:
+    """Heaviest mass that keeps the sensor within torque_safety_fraction_fs of full scale.
+
+    `zero_offset_nm` is the assembly pre-stress, and it is subtracted because we do not know
+    which way the hanging mass pulls relative to it. If the two OPPOSE, as the 2026-11-30 brake
+    sweep suggests they do on this rig, the real ceiling is higher by the same amount and this
+    is merely conservative. If they ADD, this is the only thing keeping the mass set legal.
+    Resolving that sign needs one deliberate observation: hang the smallest mass and see whether
+    the reading moves toward 2048 or away from it.
+    """
+    budget = cfg.torque_full_scale_nm * cfg.torque_safety_fraction_fs - abs(zero_offset_nm)
+    return max(0.0, budget) / (cfg.gravity_m_s2 * cfg.load_radius_m)
 
 
 # --------------------------------------------------------------------------- containers
@@ -179,6 +187,7 @@ class SpindownPoint:
     ascending: bool = True
     t_s: float = 0.0
     torque_raw_mean: float = NAN   # sensor reading if present; unused by the fit, kept for compare
+    direction: int = 0             # +1/-1 rotation; unused by the fit, recorded for assumption 12
 
 
 @dataclass(frozen=True)
@@ -450,6 +459,145 @@ def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config,
 
 # --------------------------------------------------------------------------- spin-down brake
 
+def baseline_drift(ref: list[SpindownPoint]):
+    """Brake-off decay as a function of time, plus its drift rate.
+
+    Returns `(baseline_at, drift_rev_s2_per_s)`. With interleaved brake-off runs the bearing's
+    slow wander (warming, settling) is fitted and subtracted per point instead of being averaged
+    into a constant that is wrong at both ends of the sweep. With a single baseline, or several
+    taken at the same instant, it degrades to that constant -- the old behaviour.
+    """
+    t = np.array([s.t_s for s in ref], dtype=float)
+    a = np.array([s.slope_rev_s2 for s in ref], dtype=float)
+    if len(ref) >= 2 and np.ptp(t) > 0:
+        k, c = np.polyfit(t, a, 1)
+        return (lambda ts: float(k) * ts + float(c)), float(k)
+    mean = float(a.mean())
+    return (lambda ts: mean), 0.0
+
+
+@dataclass(frozen=True)
+class WheelComparison:
+    """Two wheels of known CAD inertia, compared dynamically against the same brake torques."""
+    inertia_a_kg_m2: float
+    inertia_b_kg_m2: float
+    ratio_cad: float           # J_b / J_a, from CAD
+    ratio_measured: float      # J_b / J_a, from the coast-downs
+    ratio_sd: float
+    disagreement_pct: float    # measured vs CAD
+    n_pairs: int               # setpoints present in both wheels' data
+    # Provenance. None of this enters the arithmetic -- J cannot be derived from a mass, because
+    # distribution is what matters (section 3). It is recorded so the saved result says WHICH
+    # wheels were compared, and so a mistyped inertia can be caught before it is blamed on CAD.
+    label_a: str = ""
+    label_b: str = ""
+    mass_a_kg: float = NAN
+    mass_b_kg: float = NAN
+    shape_factor_a: float = NAN   # J / (m R^2): 0.5 solid disc, 1.0 thin rim
+    shape_factor_b: float = NAN
+    setpoints: tuple[int, ...] = ()
+    ratios: tuple[float, ...] = ()
+    valid: bool = False
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+def delta_alpha_by_setpoint(spins: list[SpindownPoint]) -> dict[int, float]:
+    """Drift-corrected change in deceleration per setpoint: alpha(u) - alpha(0), in rev/s^2.
+
+    Referencing each point to the interleaved baseline AT ITS OWN TIME is what makes the
+    friction term cancel, which is what lets two wheels of different mass -- and therefore
+    different bearing load and different friction -- be compared at all.
+    """
+    ref = [s for s in spins if s.setpoint_raw == 0]
+    if not ref:
+        raise ValueError("Wheel comparison needs brake-off (setpoint 0) runs in each block.")
+    baseline_at, _ = baseline_drift(ref)
+    out: dict[int, list[float]] = {}
+    for s in spins:
+        if s.setpoint_raw != 0:
+            out.setdefault(s.setpoint_raw, []).append(baseline_at(s.t_s) - s.slope_rev_s2)
+    return {u: float(np.mean(v)) for u, v in out.items()}
+
+
+def _shape_factor(inertia_kg_m2: float, mass_kg: float, radius_m: float) -> float:
+    """J / (m R^2). A real wheel sits between 0.5 (solid disc) and 1.0 (all mass at the rim)."""
+    if not (mass_kg and radius_m) or not np.isfinite(mass_kg):
+        return NAN
+    return inertia_kg_m2 / (mass_kg * radius_m ** 2)
+
+
+def compare_wheels(spins_a: list[SpindownPoint], spins_b: list[SpindownPoint],
+                   inertia_a_kg_m2: float, inertia_b_kg_m2: float,
+                   cfg: Config, mass_a_kg: float = NAN, mass_b_kg: float = NAN,
+                   radius_a_m: float = NAN, radius_b_m: float = NAN,
+                   label_a: str = "", label_b: str = "") -> WheelComparison:
+    """Measure J_b/J_a from coast-downs and test it against what CAD claims.
+
+    With the brake torque the same for both wheels, (J + J_fixed) * dAlpha = tau_b(u), so
+
+        J_b / J_a  ~=  dAlpha_a(u) / dAlpha_b(u)
+
+    at every shared setpoint. J_fixed (brake rotor, shaft, encoder) cancels to within its own
+    size, which the B1 datasheet puts at 0.02 % of the wheel -- far below what this can resolve,
+    so it is ignored rather than fitted (trying to fit it is catastrophic cancellation).
+
+    This does NOT give an absolute inertia, and it cannot: the sensor is not involved, so no
+    absolute torque enters. What it tests is whether the CAD models of the two wheels are
+    consistent with how the rig actually decelerates.
+    """
+    da, db = delta_alpha_by_setpoint(spins_a), delta_alpha_by_setpoint(spins_b)
+    shared = sorted(set(da) & set(db))
+    ratios = [da[u] / db[u] for u in shared if db[u] != 0]
+    ratio_cad = inertia_b_kg_m2 / inertia_a_kg_m2
+
+    failures, notes = [], []
+    if len(ratios) < 2:
+        failures.append(f"only {len(ratios)} shared setpoint(s); need at least 2 to see scatter")
+    measured = float(np.mean(ratios)) if ratios else NAN
+    sd = float(np.std(ratios, ddof=1)) if len(ratios) > 1 else NAN
+    disagree = 100 * abs(measured / ratio_cad - 1) if ratios and ratio_cad else NAN
+
+    if np.isfinite(disagree) and disagree > cfg.wheel_compare_tol_pct:
+        failures.append(
+            f"measured J ratio {measured:.4f} disagrees with CAD {ratio_cad:.4f} by "
+            f"{disagree:.1f}% (> {cfg.wheel_compare_tol_pct}%). One of the two CAD models is "
+            "wrong, or the brake did not repeat between the blocks.")
+    if np.isfinite(sd) and np.isfinite(measured) and measured and 100 * sd / measured > 5:
+        notes.append(f"ratio scatter {100 * sd / measured:.1f}% across setpoints is high; the "
+                     "brake may not be repeating -- interleave the blocks more finely.")
+    dirs = {s.direction for s in spins_a + spins_b if s.direction}
+    if len(dirs) > 1:
+        failures.append("the two blocks were not all turned the same way (assumption 12)")
+
+    # Catch a mistyped inertia BEFORE the ratio check blames CAD for it. A wheel cannot carry
+    # more inertia than a hoop with all its mass at the rim, so f > 1 is not a shape, it is a
+    # typo -- and an order-of-magnitude slip is exactly what this is here to catch.
+    f_a = _shape_factor(inertia_a_kg_m2, mass_a_kg, radius_a_m)
+    f_b = _shape_factor(inertia_b_kg_m2, mass_b_kg, radius_b_m)
+    for name, f, j, m in (("A", f_a, inertia_a_kg_m2, mass_a_kg),
+                          ("B", f_b, inertia_b_kg_m2, mass_b_kg)):
+        if not np.isfinite(f):
+            continue
+        if f > 1.2:
+            failures.append(
+                f"wheel {name}: J/(m R^2) = {f:.2f}, above a thin rim (1.0). {j:.4g} kg*m^2 at "
+                f"{m * 1000:.0f} g is not a physical wheel -- check the inertia for a unit or "
+                "decimal slip before trusting any disagreement below.")
+        elif f < 0.3:
+            notes.append(f"wheel {name}: J/(m R^2) = {f:.2f} is unusually hub-heavy "
+                         "(solid disc is 0.5); worth double-checking the CAD value.")
+
+    return WheelComparison(
+        inertia_a_kg_m2=inertia_a_kg_m2, inertia_b_kg_m2=inertia_b_kg_m2,
+        ratio_cad=ratio_cad, ratio_measured=measured, ratio_sd=sd,
+        disagreement_pct=disagree, n_pairs=len(ratios),
+        setpoints=tuple(shared), ratios=tuple(ratios),
+        label_a=label_a, label_b=label_b, mass_a_kg=mass_a_kg, mass_b_kg=mass_b_kg,
+        shape_factor_a=f_a, shape_factor_b=f_b,
+        valid=not failures, failures=tuple(failures), notes=tuple(notes))
+
+
 def spindown_to_brake_points(spins: list[SpindownPoint],
                              inertia_kg_m2: float) -> list[BrakeCalPoint]:
     """Turn coast-down slopes into brake torques: tau_b(u) = J * 2pi * (alpha_u - alpha_0).
@@ -462,7 +610,7 @@ def spindown_to_brake_points(spins: list[SpindownPoint],
     ref = [s for s in spins if s.setpoint_raw == 0]
     if not ref:
         raise ValueError("Spin-down calibration needs at least one brake-off (setpoint 0) run.")
-    a0 = float(np.mean([s.slope_rev_s2 for s in ref]))
+    baseline_at, _ = baseline_drift(ref)
     # The reference's own fast/slow split is subtracted too: bearing drag is itself speed
     # dependent, and without this the test would blame the brake for viscous bearing losses.
     ref_tilt = float(np.mean([s.slope_fast_rev_s2 - s.slope_slow_rev_s2 for s in ref
@@ -470,7 +618,7 @@ def spindown_to_brake_points(spins: list[SpindownPoint],
 
     out = []
     for s in spins:
-        tau = inertia_kg_m2 * 2 * np.pi * (a0 - s.slope_rev_s2)
+        tau = inertia_kg_m2 * 2 * np.pi * (baseline_at(s.t_s) - s.slope_rev_s2)
         tilt = s.slope_fast_rev_s2 - s.slope_slow_rev_s2
         dv = s.speed_span_rev_s / 2
         slope_nm_per_rev_s = (inertia_kg_m2 * 2 * np.pi * (tilt - ref_tilt) / dv
