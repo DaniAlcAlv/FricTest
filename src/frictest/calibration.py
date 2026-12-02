@@ -55,7 +55,13 @@ class TorqueCalPoint:
     raw_std: float
     ascending: bool         # True on the up-leg of the sweep, False on the down-leg
     t_s: float = 0.0        # seconds since the start of the sweep (for drift analysis)
-    slipped: bool = False   # encoder moved during the window -> equilibrium did not hold
+    slipped: bool = False   # encoder moved -> the brake did not hold, equilibrium did not hold
+    # The wheel held but the reading cannot be the load (e.g. the mass rests on the floor).
+    discarded: bool = False
+
+    @property
+    def excluded(self) -> bool:
+        return self.slipped or self.discarded
 
 
 @dataclass(frozen=True)
@@ -111,9 +117,9 @@ class BrakeCalibration:
     curve_rms_nm: float
     # brake: tau = tau_drag + k_b * i, the LOCAL gain over the linear window below
     k_b_nm_per_count: float
-    # Intercept at zero coil current. The reaction sensor sees the whole retarding path, so this
-    # is the brake's residual particle drag PLUS the shaft bearing drag -- i.e. the friction the
-    # wheel feels with the brake off, not the brake's residual alone.
+    # Intercept at zero coil current: the brake-off drag that REACHES THE SENSOR (residual
+    # particle drag plus bearing drag). Not the wheel's friction -- the sensor sees only part of
+    # that (docs/calibration.md assumption 14); friction comes from the encoder.
     drag_nm: float
     torque_r2: float
     residual_rms_nm: float
@@ -187,6 +193,7 @@ class SpindownPoint:
     t_s: float = 0.0
     torque_raw_mean: float = NAN   # sensor reading if present; unused by the fit, kept for compare
     direction: int = 0             # +1/-1 rotation; unused by the fit, recorded for assumption 12
+    block: int = 0                 # compare-wheels: each block is referenced to its own baseline
 
 
 @dataclass(frozen=True)
@@ -194,10 +201,10 @@ class BrakeComparison:
     """Static (sensor) versus spin-down (dynamics) brake calibration, on shared setpoints."""
     n_shared: int
     shape_r2: float                # how well the two methods agree on the SHAPE of the curve
-    inertia_implied_kg_m2: float   # slope of tau_static vs delta-alpha: a measurement of J
-    inertia_used_kg_m2: float      # what the spin-down fit assumed
-    inertia_ratio: float           # implied / used; 1.0 means the assumed J was right
-    offset_nm: float               # torque the sensor sees that the spin-down cannot: bearing drag
+    inertia_implied_kg_m2: float   # slope of tau_static vs delta-alpha: J in units of the sensor's k
+    inertia_used_kg_m2: float      # what the spin-down fit assumed (the CAD value)
+    inertia_ratio: float           # implied / used
+    offset_nm: float               # brake-off drag the sensor sees and the spin-down subtracts
     valid: bool
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
@@ -284,12 +291,18 @@ def _worst_load(good: list[TorqueCalPoint], k: float, intercept: float, cfg: Con
 def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueCalibration:
     """Fit tau = k * (r - r0) over the loaded points and test every assumption behind it.
 
-    Slipped points are discarded: they measured slip torque, not the applied torque
-    (assumption 9 in docs/calibration.md).
+    Slipped and discarded points are left out: they measured slip torque, or no load at all,
+    not the applied torque (assumption 9 in docs/calibration.md).
     """
-    good = [p for p in points if not p.slipped]
+    good = [p for p in points if not p.excluded]
     if len(good) < 3:
-        raise ValueError(f"Need at least 3 non-slipped calibration points, got {len(good)}.")
+        raise ValueError(f"Need at least 3 usable calibration points, got {len(good)}.")
+    if not any(p.mass_kg > 0 for p in good):
+        # Only zeros left (the brake could not hold even the lightest mass): there is no slope to
+        # fit, and k would come out as exactly 0.
+        raise ValueError("No loaded point survived, only zeros: nothing to fit. The brake could "
+                         "not hold even the lightest mass; check that it is powered, or raise "
+                         "cal_hold_setpoint_raw.")
 
     raw = np.array([p.raw_mean for p in good])
     tau = np.array([p.torque_nm for p in good])
@@ -306,7 +319,7 @@ def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueC
     hyst_pct = _hysteresis_pct_fs(tau[up], raw[up], tau[~up], raw[~up],
                                   fs / abs(k) if k else 0.0)
 
-    zeros = [p.raw_mean for p in points if p.mass_kg == 0 and not p.slipped]
+    zeros = [p.raw_mean for p in points if p.mass_kg == 0 and not p.excluded]
     zero_return = float(np.ptp(zeros)) if len(zeros) > 1 else NAN
 
     failures = []
@@ -330,7 +343,11 @@ def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueC
         failures.append(f"zero drifted {zero_return:.1f} counts, beyond the noise and scatter "
                         f"floor ({drift_limit:.1f}); fit is drift-limited")
     if any(p.slipped for p in points):
-        failures.append(f"{sum(p.slipped for p in points)} point(s) slipped and were discarded")
+        failures.append(f"{sum(p.slipped for p in points)} point(s) slipped (the brake did not "
+                        "hold) and were left out")
+    if any(p.discarded for p in points):
+        failures.append(f"{sum(p.discarded for p in points)} point(s) discarded: the reading "
+                        "could not be the load (mass resting on something?)")
 
     return TorqueCalibration(
         k_nm_per_count=k,
@@ -551,15 +568,22 @@ def delta_alpha_by_setpoint(spins: list[SpindownPoint]) -> dict[int, float]:
     Referencing each point to the interleaved baseline AT ITS OWN TIME is what makes the
     friction term cancel, which is what lets two wheels of different mass -- and therefore
     different bearing load and different friction -- be compared at all.
+
+    Each `block` gets its own baseline: a wheel is re-seated between blocks, so its friction can
+    step, and one drift line through several blocks would split that step across all of them.
     """
-    ref = [s for s in spins if s.setpoint_raw == 0]
-    if not ref:
-        raise ValueError("Wheel comparison needs brake-off (setpoint 0) runs in each block.")
-    baseline_at, _ = baseline_drift(ref)
-    out: dict[int, list[float]] = {}
+    blocks: dict[int, list[SpindownPoint]] = {}
     for s in spins:
-        if s.setpoint_raw != 0:
-            out.setdefault(s.setpoint_raw, []).append(baseline_at(s.t_s) - s.slope_rev_s2)
+        blocks.setdefault(s.block, []).append(s)
+    out: dict[int, list[float]] = {}
+    for b, block in blocks.items():
+        ref = [s for s in block if s.setpoint_raw == 0]
+        if not ref:
+            raise ValueError(f"Block {b} has no brake-off (setpoint 0) run; every block needs one.")
+        baseline_at, _ = baseline_drift(ref)
+        for s in block:
+            if s.setpoint_raw != 0:
+                out.setdefault(s.setpoint_raw, []).append(baseline_at(s.t_s) - s.slope_rev_s2)
     return {u: float(np.mean(v)) for u, v in out.items()}
 
 
@@ -675,6 +699,52 @@ def spindown_to_brake_points(spins: list[SpindownPoint],
     return out
 
 
+@dataclass(frozen=True)
+class BrakeCheck:
+    """Routine verification: does the brake still produce the torque its calibration says?"""
+    setpoints: tuple[int, ...]
+    measured_nm: tuple[float, ...]
+    expected_nm: tuple[float, ...]
+    deviation_pct: tuple[float, ...]
+    tol_pct: float
+    valid: bool
+    failures: tuple[str, ...] = ()
+
+
+def check_brake(spins: list[SpindownPoint], inertia_kg_m2: float, saved: dict | None,
+                cfg: Config) -> BrakeCheck:
+    """Compare a few coast-downs with the saved spin-down brake calibration.
+
+    `saved` is the calibration as stored (`brake_spindown_calibration.json`). Expected torque is
+    taken through the saved driver model from the SETPOINT, because a setpoint is what an
+    experiment commands: a drifting driver is as much a fault as a drifting brake.
+    """
+    tol = cfg.brake_check_tol_pct
+    if saved is None or not saved.get("valid", False):
+        why = ("no brake calibration found" if saved is None
+               else "the saved brake calibration failed its own checks")
+        return BrakeCheck((), (), (), (), tol, False,
+                          (f"{why}; run `frictest calibrate-brake --method spindown` on this "
+                           "rig first",))
+    by: dict[int, list[float]] = {}
+    for p in spindown_to_brake_points(spins, inertia_kg_m2):
+        if p.setpoint_raw:
+            by.setdefault(p.setpoint_raw, []).append(p.torque_nm)
+    sps = sorted(by)
+    measured = [float(np.mean(by[u])) for u in sps]
+    expected = [float(np.polyval(saved["curve_coeffs"],
+                                 saved["current_per_setpoint"] * u + saved["current_offset_raw"]))
+                for u in sps]
+    dev = [100 * (m / e - 1) if e > 0 else NAN for m, e in zip(measured, expected)]
+    failures = [f"setpoint {u}: {m * 1e3:.2f} mN*m measured, {e * 1e3:.2f} calibrated "
+                f"({d:+.1f}%, tolerance +/-{tol:g}%)"
+                for u, m, e, d in zip(sps, measured, expected, dev) if not abs(d) <= tol]
+    if not sps:
+        failures.append("no braked coast-down was recorded")
+    return BrakeCheck(tuple(sps), tuple(measured), tuple(expected), tuple(dev), tol,
+                      not failures, tuple(failures))
+
+
 def compare_brake_methods(static_points: list[BrakeCalPoint],
                           spins: list[SpindownPoint],
                           inertia_used_kg_m2: float,
@@ -686,24 +756,27 @@ def compare_brake_methods(static_points: list[BrakeCalPoint],
 
         tau_static(u) = J * (alpha_u - alpha_0) + tau_offset
 
-    So regressing one on the other *measures* J, with the intercept absorbing the torque the
-    sensor sees but the subtraction removes (bearing and residual brake drag). The R^2 of that
-    regression is the real cross-validation: it is scale-free, so it tests whether the two
-    methods agree on the shape of the curve without either having to be right about J.
+    So regressing one on the other gives J -- in units of the sensor's k, since spin-down and
+    sensor together only ever fix J/k -- with the intercept absorbing the drag the sensor sees
+    but the subtraction removes. The R^2 of that regression is the real cross-validation: it is
+    scale-free, so it tests whether the two methods agree on the shape of the curve.
+
+    Each coast-down is referenced to the drift-fitted baseline at its own time, exactly as in
+    `spindown_to_brake_points`; a plain mean would put the drift back into the comparison.
     """
     ref = [s for s in spins if s.setpoint_raw == 0]
     if not ref:
         raise ValueError("Comparison needs a brake-off (setpoint 0) spin-down.")
-    a0 = float(np.mean([s.slope_rev_s2 for s in ref]))
+    baseline_at, _ = baseline_drift(ref)
 
     by_setpoint: dict[int, list[float]] = {}
     for s in spins:
-        by_setpoint.setdefault(s.setpoint_raw, []).append(s.slope_rev_s2)
+        by_setpoint.setdefault(s.setpoint_raw, []).append(baseline_at(s.t_s) - s.slope_rev_s2)
 
     x, y = [], []
     for p in static_points:
         if p.setpoint_raw in by_setpoint:
-            x.append(2 * np.pi * (a0 - float(np.mean(by_setpoint[p.setpoint_raw]))))
+            x.append(2 * np.pi * float(np.mean(by_setpoint[p.setpoint_raw])))
             y.append(p.torque_nm)
     x, y = np.array(x), np.array(y)
 
@@ -725,10 +798,10 @@ def compare_brake_methods(static_points: list[BrakeCalPoint],
                         "brake-off run really had the brake off")
     if np.isfinite(ratio) and not (1 / cfg.compare_max_inertia_ratio <= ratio
                                    <= cfg.compare_max_inertia_ratio):
-        notes.append(f"measured J is {ratio:.2f}x the assumed value -- the geometric estimate was "
-                     "off, which is expected. Re-run with the measured J for absolute torques.")
-    notes.append(f"intercept {offset:+.5g} N*m is torque the sensor sees but the spin-down "
-                 "subtracts away (bearing + residual brake drag), not an error")
+        notes.append(f"implied J is {ratio:.2f}x the CAD value. It carries the sensor's k, so "
+                     "suspect the torque calibration (or its masses) before the CAD model.")
+    notes.append(f"intercept {offset:+.5g} N*m is brake-off drag the sensor sees but the "
+                 "spin-down subtracts away -- not the wheel's friction (assumption 14)")
 
     return BrakeComparison(
         n_shared=len(x), shape_r2=shape_r2, inertia_implied_kg_m2=j_implied,

@@ -87,7 +87,10 @@ class Config:
     # --- Brake calibration (Placid Industries B1, 0.6-16 oz-in; see docs/datasheets/) ---
     brake_rated_torque_nm: float = 0.1130    # 16 oz-in at 100% rated coil current
     brake_setpoints_raw: tuple[int, ...] = (0, 4000, 8000, 12000, 16000, 20000)
-    brake_max_setpoint_raw: int = 24000  # hard clamp on any BrakeCurrentSetPoint write
+    # Hard clamp on any BrakeCurrentSetPoint write: a backstop that caps the worst case near the
+    # sensor's rating, far from destruction. The live guard enforces the real limit
+    # (docs/calibration.md section 4, "Setting the setpoint ceiling").
+    brake_max_setpoint_raw: int = 24000
     brake_safety_fraction_fs: float = 0.7    # abort a sweep beyond this fraction of FS, either sign
     brake_settle_s: float = 0.3          # dwell after changing the setpoint (datasheet response: 8 ms)
     brake_cooldown_s: float = 1.0        # zero-current dwell between points (demagnetise, cool)
@@ -128,7 +131,7 @@ class Config:
     warn_on_mixed_direction: bool = True
     # --- characterize: the ROUTINE per-wheel check (README "Characterize a wheel") ---
     # Friction from the encoder alone: tau = J * 2pi * |slope|. No masses, no torque sensor (which
-    # under-reads friction, assumption 14), no brake unless --with-brake.
+    # under-reads friction, assumption 14), no brake unless --check-brake.
     characterize_trials: int = 5
     characterize_min_r2: float = 0.98        # every decay straight = constant (Coulomb) friction
     characterize_max_cv_pct: float = 5.0     # trial-to-trial scatter; a good wheel shows ~3%
@@ -138,6 +141,12 @@ class Config:
     # Expected friction for this wheel type [mN*m], or None. Set it once from a few good wheels;
     # it is what turns "the numbers look fine" into "this wheel is like the others".
     characterize_friction_range_mnm: tuple[float, float] | None = None
+    # --check-brake: VERIFY the brake against its saved spin-down calibration, don't recalibrate.
+    # The curve belongs to the rig (brake + driver), so it is calibrated once per rig with
+    # `calibrate-brake --method spindown`; routine use only confirms it still holds. One run per
+    # setpoint, with brake-off runs interleaved: 6 pushes.
+    brake_check_setpoints_raw: tuple[int, ...] = (8000, 16000)
+    brake_check_tol_pct: float = 10.0        # measured vs calibrated torque, per setpoint
 
     # --- compare-wheels: validate the CAD inertias dynamically (docs/calibration.md section 10)
     # Swapping in a wheel of known, different J and repeating the brake-difference measurement

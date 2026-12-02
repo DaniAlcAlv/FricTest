@@ -1,8 +1,8 @@
 """Weight-free hardware self-test: everything that can be checked without calibration masses.
 
 Run this before trusting a calibration, and after any reassembly. It exercises the wiring, the
-sensor zero against the assembly acceptance window, the encoder, and -- only with explicit
-permission -- the brake drive, the clamp and the release-on-exit path.
+sensor zero against the assembly acceptance window, the encoder, and the brake drive, the clamp
+and the release-on-exit path (gentle setpoints only, see `check_brake_setpoints_raw`).
 
 What it deliberately cannot check: absolute torque scale. That needs a known mass (see
 docs/calibration.md section 3). Everything else is here.
@@ -114,8 +114,9 @@ def check_encoder(sensor, cfg: Config, prompt=input) -> Check:
     """Needs a hand: spin the wheel so the encoder is seen to count in both directions."""
     from .models import tick_delta
 
-    prompt(f"\n  Spin the wheel back and forth by hand for {cfg.check_spin_s:.0f} s, "
-           "then press Enter to start...")
+    prompt(f"\n  Encoder check: press Enter, then turn the wheel by hand one way and then the "
+           f"other for {cfg.check_spin_s:.0f} s...")
+    print("  Recording -- turn the wheel both ways now.", flush=True)
     start = sensor.read_sample().encoder
     seen_fwd = seen_rev = False
     prev, t0 = start, time.perf_counter()
@@ -126,6 +127,7 @@ def check_encoder(sensor, cfg: Config, prompt=input) -> Check:
         seen_rev |= d < 0
         prev = cur
         time.sleep(cfg.sample_period_s)
+    print("  Done, you can let go.")
     moved = abs(int(tick_delta(start, prev)))
     if seen_fwd and seen_rev:
         return Check("Encoder", PASS, f"counted both directions ({moved} net ticks)")
@@ -185,15 +187,13 @@ def check_brake_clamp(sensor, cfg: Config) -> Check:
                  f"10x over-range gave {high:.0f}, ceiling gives {at_ceiling:.0f}")
 
 
-def run_checks(sensor, cfg: Config, allow_brake: bool, prompt=input) -> list[Check]:
+def run_checks(sensor, cfg: Config, prompt=input) -> list[Check]:
     checks = [check_identity(sensor)]
     checks += check_torque_zero(sensor, cfg)
     checks.append(check_brake_off(sensor, cfg))
     checks.append(check_encoder(sensor, cfg, prompt))
-    if not allow_brake:
-        checks.append(Check("Brake drive", SKIP, "pass --allow-brake to test the brake"))
-    elif not getattr(sensor, "brake_capable", False):
-        checks.append(Check("Brake drive", SKIP, "backend cannot drive the brake"))
+    if not getattr(sensor, "brake_capable", False):
+        checks.append(Check("Brake drive", FAIL, "the brake cannot be driven on this backend"))
     else:
         checks += check_brake_drive(sensor, cfg)
         checks.append(check_brake_clamp(sensor, cfg))

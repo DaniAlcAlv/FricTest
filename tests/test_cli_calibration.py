@@ -83,6 +83,51 @@ def test_a_mass_the_brake_cannot_hold_stops_the_climb(tmp_path):
     assert cal.r2 > 0.999                          # the held points still calibrate
 
 
+def test_the_prestress_ceiling_stops_the_climb_but_keeps_the_points(tmp_path):
+    """Hitting the derated ceiling used to SystemExit and throw every point away."""
+    cfg = Config(cal_masses_kg=(0.005, 0.010, 0.020, 0.035), **FAST)
+    hung = []
+
+    def prompt_for(wheel):
+        def prompt(m):
+            hung.append(m)
+            wheel.apply_static_load(calibration.torque_from_mass(m, cfg))
+        return prompt
+
+    wheel = _wheel()
+    store = CsvStore(tmp_path)
+    with wheel:
+        # ~31 mN*m of pre-stress at the simulator's scale: the ceiling drops to ~33 g
+        cal = run_torque_calibration(cfg, wheel, store, prompt_for(wheel), show_plot=False,
+                                     zero_raw=2948.0)
+    assert 0.035 not in hung
+    assert cal.r2 > 0.999 and (store.dir / "torque_calibration.json").exists()
+
+
+def test_the_interlock_aborts_the_sweep_and_resets_the_latch():
+    from frictest.acquisition import AcquisitionError
+    from frictest.cli import _check_interlock
+
+    class Board:
+        cleared = False
+
+        def __init__(self, tripped):
+            self._t = tripped
+
+        def torque_limit_tripped(self):
+            return self._t
+
+        def clear_torque_limit(self):
+            self.cleared = True
+
+    _check_interlock(Board(False))
+    _check_interlock(object())                    # a backend without the register: no-op
+    board = Board(True)
+    with pytest.raises(AcquisitionError, match="interlock fired"):
+        _check_interlock(board)
+    assert board.cleared
+
+
 def test_guard_is_centred_on_the_true_zero_not_r0():
     """Pre-stress counts with its sign: the band does not move with the fitted r0."""
     cfg = Config()

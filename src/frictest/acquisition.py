@@ -79,6 +79,18 @@ class _PacedReader:
         return self._sensor.read_sample()
 
 
+def _recording(what: str) -> None:
+    """Operator cue that the measurement has started (same pattern as `frictest check`)."""
+    print(f"  Recording -- {what}", flush=True)
+
+
+def _done(what: str) -> None:
+    print(f"  Done, {what}", flush=True)
+
+
+_COASTING = "let it coast; don't touch the wheel until it stops."
+
+
 def _wait_for_push(sensor: _PacedReader, cfg: Config) -> Sample:
     prev = sensor.read()
     t0 = prev.t
@@ -95,7 +107,7 @@ def _wait_for_push(sensor: _PacedReader, cfg: Config) -> Sample:
 def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
     reader = _PacedReader(sensor, cfg.sample_period_s)
     samples = [_wait_for_push(reader, cfg)]
-    print("Push detected, recording until the wheel stops...")
+    _recording(_COASTING)
     last_print = 0.0
     stop = None
     while stop is None:
@@ -113,6 +125,7 @@ def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
     # Keep recording until post_stop_s of rest after the stop (part is already in the stop window).
     while samples[-1].t - samples[stop].t < cfg.post_stop_s:
         samples.append(reader.read())
+    _done("the wheel has stopped.")
 
     t = np.array([s.t for s in samples])
     torque = [s.torque_raw for s in samples]
@@ -157,6 +170,7 @@ def record_static(sensor: WheelSensor, cfg: Config,
     average = cfg.cal_average_s if average_s is None else average_s
     reader = _PacedReader(sensor, cfg.sample_period_s)
 
+    _recording(f"hands off the wheel and the string for {settle + average:.1f} s.")
     first = reader.read()
     t0 = first.t
     while reader.read().t - t0 < settle:
@@ -165,6 +179,7 @@ def record_static(sensor: WheelSensor, cfg: Config,
     samples = [reader.read()]
     while samples[-1].t - samples[0].t < average:
         samples.append(reader.read())
+    _done("point taken.")
 
     torque = np.array([s.torque_raw for s in samples], dtype=float)
     current = np.array([s.brake_current_raw for s in samples], dtype=float)
@@ -205,6 +220,7 @@ def record_brake_window(sensor: WheelSensor, cfg: Config,
         raise AcquisitionError("Brake calibration needs the torque sensor.")
     reader = _PacedReader(sensor, cfg.sample_period_s)
     samples = [_wait_for_push(reader, cfg)]
+    _recording(_COASTING)
 
     while True:
         s = reader.read()
@@ -214,6 +230,7 @@ def record_brake_window(sensor: WheelSensor, cfg: Config,
             raise AcquisitionError("Wheel did not stop within max_trial_s.")
         if _stop_index(samples, cfg) is not None:
             break
+    _done("the wheel has stopped.")
 
     t = np.array([s.t for s in samples])
     enc = np.array([s.encoder for s in samples], dtype=np.uint32)
@@ -283,6 +300,7 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
     """
     reader = _PacedReader(sensor, cfg.sample_period_s)
     samples = [_wait_for_push(reader, cfg)]
+    _recording(_COASTING)
     while True:
         s = reader.read()
         check_guard(s.torque_raw, guard)
@@ -292,6 +310,7 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
         stop = _stop_index(samples, cfg)
         if stop is not None:
             break
+    _done("the wheel has stopped.")
 
     t = np.array([s.t for s in samples])
     enc = np.array([s.encoder for s in samples], dtype=np.uint32)

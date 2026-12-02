@@ -676,6 +676,61 @@ def test_compare_wheels_corrects_baseline_drift_per_block():
     assert cmp_.ratio_measured == pytest.approx(JB / JA, rel=0.02)
 
 
+def test_compare_wheels_references_each_block_to_its_own_baseline():
+    """A wheel re-seated between blocks can step in friction. Both blocks restart t_s at 0, so a
+    single drift line through them would split the step across every point."""
+    cfg = Config()
+    JA, JB = 6.40766e-4, 1.28e-3
+    sp = [0, 8000, 12000, 16000, 0]
+    a1 = _block(JA, sp)
+    a2 = [replace(s, slope_rev_s2=s.slope_rev_s2 - 0.08, block=1) for s in _block(JA, sp)]
+    b1 = _block(JB, sp)
+    b2 = [replace(s, slope_rev_s2=s.slope_rev_s2 + 0.05, block=1) for s in _block(JB, sp)]
+    cmp_ = calibration.compare_wheels(a1 + a2, b1 + b2, JA, JB, cfg)
+    assert cmp_.ratio_measured == pytest.approx(JB / JA, rel=1e-6)
+    assert cmp_.ratio_sd == pytest.approx(0.0, abs=1e-9)
+    assert cmp_.valid
+
+
+def test_method_comparison_is_drift_corrected_like_the_spindown():
+    """The brake-off decay drifts through the sweep. The cross-check must reference each
+    coast-down to the baseline at its own time, as spindown_to_brake_points does."""
+    cfg = Config()
+    J = 6.4e-4
+    a0, drift = -0.26, -4e-4                     # baseline slows 0.04 rev/s^2 over 100 s
+    taus = {0: 0.0, 4000: 0.004, 8000: 0.010, 12000: 0.018, 16000: 0.028}
+    spins, static, t = [], [], 0.0
+    for u in (0, 4000, 8000, 0, 12000, 16000, 0):
+        base = a0 + drift * t
+        spins.append(_spin(u, t, base - taus[u] / (J * 2 * np.pi)))
+        t += 15.0
+    for u, tau in taus.items():
+        static.append(calibration.BrakeCalPoint(u, u / 16, tau + 0.001, 0.0, 1.0, True))
+    cmp_ = calibration.compare_brake_methods(static, spins, J, cfg)
+    assert cmp_.shape_r2 == pytest.approx(1.0, abs=1e-9)
+    assert cmp_.inertia_implied_kg_m2 == pytest.approx(J, rel=1e-6)
+    assert cmp_.offset_nm == pytest.approx(0.001, abs=1e-9)
+
+
+def test_a_sweep_with_only_zeros_left_raises_a_clear_error_not_a_zero_k():
+    """The brake could not hold even the lightest mass: only the zero points survive."""
+    cfg = Config()
+    pts = [calibration.TorqueCalPoint(0.0, 0.0, 2048.0 + d, 1.0, True, 0.0) for d in (0, 1, 2)]
+    pts.append(calibration.TorqueCalPoint(0.005, 0.0039, 1900.0, 1.0, True, 0.0, slipped=True))
+    with pytest.raises(ValueError, match="only zeros"):
+        calibration.fit_torque_calibration(pts, cfg)
+
+
+def test_discarded_and_slipped_points_are_reported_separately():
+    cfg = Config()
+    pts = _synthetic_points(cfg)
+    pts[2] = replace(pts[2], discarded=True)
+    pts[3] = replace(pts[3], slipped=True)
+    cal = calibration.fit_torque_calibration(pts, cfg)
+    assert any("1 point(s) slipped" in f for f in cal.failures)
+    assert any("1 point(s) discarded" in f for f in cal.failures)
+
+
 def test_compare_wheels_catches_a_mistyped_inertia_before_blaming_cad():
     """A decimal slip must be reported as a typo, not as a CAD disagreement."""
     cfg = Config()

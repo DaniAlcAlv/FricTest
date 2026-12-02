@@ -29,25 +29,32 @@ def _by_name(checks):
 def test_good_rig_passes_everything():
     wheel = SimulatedWheel(torque_noise_counts=1.5, brake_k_b_nm_per_count=7.6e-6,
                            brake_drag_nm=0.002)
-    checks = selftest.run_checks(wheel, CFG, allow_brake=True, prompt=_spin(wheel))
+    checks = selftest.run_checks(wheel, CFG, prompt=_spin(wheel))
     assert all(c.status in (PASS, SKIP) for c in checks), [str(c) for c in checks]
     assert selftest.print_checks(checks) is True
 
 
-def test_brake_tests_are_skipped_without_permission():
+def test_the_brake_is_always_tested():
     wheel = SimulatedWheel(torque_noise_counts=1.5)
-    checks = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False, prompt=_spin(wheel)))
-    assert checks["Brake drive"].status == SKIP
+    checks = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
+    assert {"Brake responds", "Brake releases", "Setpoint clamp"} <= set(checks)
+    assert "Brake drive" not in checks             # no "skipped" entry any more
+
+
+def test_a_backend_that_cannot_drive_the_brake_fails_instead_of_skipping():
+    wheel = SimulatedWheel(torque_noise_counts=1.5, allow_brake=False)
+    checks = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
+    assert checks["Brake drive"].status == FAIL
 
 
 def test_pre_stressed_mount_is_caught():
     """A zero outside the assembly window means built-in torque, which biases everything."""
     wheel = SimulatedWheel(torque_noise_counts=1.5, torque_zero_count=2300.0)
-    warn = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False, prompt=_spin(wheel)))
+    warn = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
     assert warn["Torque zero"].status == WARN       # inside 1500-2500, outside 2000-2096
 
     wheel = SimulatedWheel(torque_noise_counts=1.5, torque_zero_count=2800.0)
-    bad = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False, prompt=_spin(wheel)))
+    bad = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
     assert bad["Torque zero"].status == FAIL        # outside the safe range entirely
     assert selftest.print_checks(list(bad.values())) is False
 
@@ -55,20 +62,20 @@ def test_pre_stressed_mount_is_caught():
 def test_dead_sensor_is_caught_by_its_silence():
     # A live strain-gauge bridge is never perfectly still; an unplugged one is.
     wheel = SimulatedWheel(torque_noise_counts=0.0)
-    checks = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False, prompt=_spin(wheel)))
+    checks = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
     assert checks["Torque noise"].status == FAIL
 
 
 def test_missing_torque_sensor_is_reported_as_fatal_for_calibration():
     wheel = SimulatedWheel(has_torque=False)
-    checks = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False, prompt=_spin(wheel)))
+    checks = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
     assert checks["Torque sensor"].status == SKIP
     assert "impossible" in checks["Torque sensor"].detail
 
 
 def test_still_wheel_fails_the_encoder_check():
     wheel = SimulatedWheel(torque_noise_counts=1.5)
-    checks = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False,
+    checks = _by_name(selftest.run_checks(wheel, CFG,
                                           prompt=lambda _msg: None))   # nobody spins it
     assert checks["Encoder"].status == FAIL
 
@@ -77,14 +84,14 @@ def test_unclamped_setpoint_is_caught():
     """Guards the real clamp: a backend that passes the setpoint straight through must fail."""
     wheel = SimulatedWheel(torque_noise_counts=1.5, brake_k_b_nm_per_count=7.6e-6,
                            max_setpoint_raw=10**9)
-    checks = _by_name(selftest.run_checks(wheel, CFG, allow_brake=True, prompt=_spin(wheel)))
+    checks = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
     assert checks["Setpoint clamp"].status == FAIL
 
 
 def test_brake_left_on_is_caught():
     wheel = SimulatedWheel(torque_noise_counts=1.5, brake_k_b_nm_per_count=7.6e-6)
     wheel.set_brake(8000)
-    checks = _by_name(selftest.run_checks(wheel, CFG, allow_brake=False, prompt=_spin(wheel)))
+    checks = _by_name(selftest.run_checks(wheel, CFG, prompt=_spin(wheel)))
     assert checks["Brake at rest"].status == FAIL
 
 

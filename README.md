@@ -46,9 +46,9 @@ pip install -e ".[dev]"
 
 | Command | What it does | Needs |
 | --- | --- | --- |
-| **`frictest characterize`** | **Routine, per wheel:** health check, friction in mN·m, PASS/FAIL. `--with-brake` also calibrates the brake | nothing (the wheel's CAD `J`) |
+| **`frictest characterize`** | **Routine, per wheel:** health check, friction in mN·m, PASS/FAIL. `--check-brake` also verifies the brake against its calibration | nothing (the wheel's CAD `J`); `--check-brake` needs the rig's brake calibration |
 | `frictest run` | Raw coast-down trials in rev/s² (the default; `frictest --trials 5` still works) | nothing |
-| `frictest check` | Weight-free hardware self-test | nothing |
+| `frictest check` | Weight-free hardware self-test, brake included (gentle setpoints) | nothing |
 | `frictest calibrate-torque` | Raw counts -> N·m | known masses, `--allow-brake` |
 | `frictest calibrate-brake` | Setpoint -> N·m curve | `--allow-brake`; a torque calibration *or* `--method spindown` |
 | `frictest compare-wheels` | Validates the CAD inertia of two wheels against the rig's own dynamics | a second wheel with a known CAD `J`, `--allow-brake` |
@@ -70,7 +70,7 @@ This is all a regular calibration needs. Five coast-downs, a couple of minutes, 
 
 ```powershell
 frictest characterize --label rig3-wheelA                  # friction only
-frictest characterize --label rig3-wheelA --with-brake     # rigs that use the brake in experiments
+frictest characterize --label rig3-wheelA --check-brake    # rigs that use the brake in experiments
 frictest characterize --inertia 9.1e-4 --expect-mnm 1.4 1.9   # another wheel type, with its band
 ```
 
@@ -94,8 +94,28 @@ Drift across the run and mixed push directions are reported, not failed. Set `--
 `characterize_friction_range_mnm`) once from a few good wheels of a type. Without it, PASS means
 the measurement is sound, not that the wheel is like the others.
 
-`--with-brake` adds the spin-down brake calibration, which also needs no masses. Results go to
-`characterization.json` in the session folder.
+Results go to `characterization.json` in the session folder.
+
+#### Rigs that use the brake
+
+The brake's setpoint → torque curve belongs to the **rig** (brake and driver), not to the wheel,
+so it is calibrated once per rig and only *verified* in routine use:
+
+```powershell
+frictest calibrate-brake --allow-brake --method spindown   # once per rig, and after reassembly
+frictest characterize --label rig3-wheelA --check-brake    # routine: friction + brake check
+```
+
+`--check-brake` adds 6 pushes at `brake_check_setpoints_raw`: 8000 up, 16000, 8000 back down,
+with brake-off runs between them so drift is fitted out. It compares
+the measured brake torque with the saved calibration and fails beyond `brake_check_tol_pct`
+(±10 %) at either setpoint, or if the rig has no valid brake calibration yet. A brake failure
+is reported as such, separately from the wheel's friction, and the friction result is saved
+before the check starts, so an aborted check cannot lose it.
+
+`--check-brake` is the brake opt-in for this command, standing in for `--allow-brake`. The
+overload guard is armed only if the output folder holds a torque calibration; without one the
+run says so.
 
 ---
 
@@ -114,8 +134,8 @@ Checks everything that can be verified without calibration weights. Run it befor
 calibration, and after any reassembly.
 
 ```powershell
-frictest check                   # read-only: identity, sensor zero, brake at rest, encoder
-frictest check --allow-brake     # also tests brake drive, driver linearity, clamp and release
+frictest check                   # identity, sensor zero, brake at rest, encoder, and the brake:
+                                 # drive, driver linearity, clamp and release (gentle setpoints)
 frictest check --simulate        # smoke test, no hardware
 ```
 
@@ -193,8 +213,8 @@ frictest calibrate-brake --allow-brake --method both        # run both, and meas
 | Sees residual drag | yes, as the fit intercept | **no** — the brake-off run is subtracted, so it cancels |
 | Fails if | the sensor zero drifted, the mount is pre-stressed, the gain is wrong | `J` is wrong, or something other than the brake changed between runs |
 
-The spin-down route needs **no masses and no torque sensor**, which is why it is the one
-`characterize --with-brake` runs. Curve shape — convexity, the saturation knee, hysteresis, speed dependence — comes out of the
+The spin-down route needs **no masses and no torque sensor**, which is why it is the one to
+use for each brake rig, and the one `characterize --check-brake` verifies against. Curve shape — convexity, the saturation knee, hysteresis, speed dependence — comes out of the
 slope differences alone and does not depend on `J` at all; `J` only sets the absolute scale, and
 the default is the CAD value in `config.py` (`wheel_inertia_kg_m2` = 6.408e-4 kg·m², from Lxx = 1412.648 lb·mm² about the spin axis; mass 125 g, volume 135228.18 mm³). Override with `--inertia`.
 
@@ -322,8 +342,9 @@ implementing `Store`; add metrics in `analysis.py` only.
       compare `k`. Untested so far, and needed before pushing the wheel the other way, which
       puts braking on that side of zero (assumption 12). The single-mass idea above gives both
       signs in one run
-- [ ] Set `brake_max_setpoint_raw` from `setpoint_for_torque(safe_torque_limit_nm)` once the first
-      real brake calibration exists, so the clamp reflects the measured curve rather than a guess
+- [x] Check `brake_max_setpoint_raw` (24000) against the measured brake curve: it caps the worst
+      case at ≈ rated torque, far from destruction, so it stays as a backstop
+      (docs/calibration.md §4, "Setting the setpoint ceiling")
 - [x] Report friction in N·m: `frictest characterize` (from the CAD `J`)
 - [ ] Set `characterize_friction_range_mnm` from a few good wheels of each type
 - [ ] Run `compare-wheels` against a second wheel to validate the CAD inertia to ~1%. Every

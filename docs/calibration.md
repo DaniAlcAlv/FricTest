@@ -358,12 +358,38 @@ of this part, fully modelled, not a fault.
 
 ### Setting the setpoint ceiling
 
-`Config.brake_max_setpoint_raw` ships as a conservative guess, because the raw setpoint → coil
-current scaling is unknown before calibration. **After a successful brake calibration, set it
-from the measurement**: `setpoint_for_torque(safe_torque_limit_nm)` gives the highest setpoint
-that keeps the sensor inside its safety fraction. That method refuses any torque above the limit
-outright — the brake can deliver more than the sensor survives, so a reachable setpoint is not
-the same as a safe one.
+`Config.brake_max_setpoint_raw` (**24000**) clamps every `BrakeCurrentSetPoint` write, in
+software, before it reaches the board. The register itself accepts up to 65535 (`device.yml`).
+
+**Where 24000 comes from.** It was chosen before anything was measured, as a placeholder some
+headroom above the top of the sweep (20000). No derivation was recorded. Checked against the brake
+curve the sensor measured on 2026-12-01 (`k` = 4.73 × 10⁻⁵, quadratic fit, RMS 0.34 mN·m over
+0–20000), it turns out to sit in a sensible place:
+
+| Setpoint | Brake torque | Total through the sensor, pre-stress (≈ 15 mN·m) **adding** | …**opposing** (the usual push) |
+| --- | --- | --- | --- |
+| 20000 (top of the sweep) | 38 mN·m | 76 % of rated | 33 % |
+| **24000 (the clamp)** | ≈ 54 mN·m (extrapolated) | **≈ 99 %** | 55 % |
+| ≈ 31350 | ≈ 91 mN·m | 150 %: destruction | — |
+
+So the clamp is a **backstop**, not the safety limit. Even with no overload guard armed (no
+torque calibration) and the wheel turned the adverse way, it stops at about the rated torque,
+well short of the 150 % that destroys the sensor. The policy limit, ±70 % of rated, is enforced
+by the guard band on the live reading (§7). The guard, not the clamp, is what would stop the
+20000 point of a sweep pushed the adverse way: that point is 76 % of rated.
+
+**Why not set it from the curve.** `setpoint_for_torque(safe_torque_limit_nm)` gives the highest
+setpoint inside the safety fraction *whatever the direction*. On this rig that is ≈ 18850 — below
+the 20000 the sweep needs — because it has to assume the pre-stress adds. That would trade a
+working sweep for protection the live guard already gives. Keep 24000 unless the rig changes.
+Recheck it if:
+
+- the mount is re-seated (pre-stress changes; less pre-stress means more room);
+- a different brake or driver is fitted (the curve and the setpoint → current scaling change);
+- the torque calibration moves `k`. At the low end of its range (4.3 × 10⁻⁵) every torque here
+  is ~9 % lower, so this table is the conservative case.
+
+The numbers above extrapolate the curve past 20000, the highest setpoint ever measured.
 
 Two further deviations are expected and are fitted, not ignored:
 
@@ -554,16 +580,18 @@ Mitigations, all implemented:
 
 - The firmware interlock `EnableTorqueLimit` (register 40) clears the brake setpoint when the
   torque sensor hits maximum. It is enabled by default and **the code keeps it enabled**. When it
-  trips, `TorqueLimitState` must be cleared before the brake will respond again — a path the sweep
-  handles explicitly.
+  trips, `TorqueLimitState` must be cleared before the brake will respond again. Every brake
+  sweep checks it after each point; if it fired, the sweep resets it and aborts, rather than go
+  on recording unbraked coast-downs under braked setpoints.
 - Every brake sweep aborts as soon as the reading leaves a band of ±`brake_safety_fraction_fs`
   of full scale around the **true zero** (`torque_zero_count`), well inside the interlock. The
   band is two-sided and centred on true zero, not on the fitted `r₀`, so assembly pre-stress is
   counted *with its sign*: braking that opposes it gets more room, braking that adds to it less.
   **Until 2026-12-01 this guard never armed on this rig.** It tested `abs(raw) > r₀ + limit`,
   which only fires on counts going *up*. Here braking drives them down (they reached 1524).
-- A torque calibration that failed its own checks is never used: not to convert counts, and not
-  to arm the guard.
+- A torque calibration that failed its own checks is never used to convert counts. It arms the
+  guard only if its R² is at least `torque_guard_min_r2` (0.99): a ±70 % band needs `k` to a few
+  percent, and refusing a near miss would leave the sweep with no guard at all.
 - `BrakeCurrentSetPoint` writes are clamped to `brake_max_setpoint_raw`.
 - The brake setpoint is written back to 0 on exit, **including on exception**.
 

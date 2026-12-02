@@ -80,9 +80,10 @@ def print_brake_calibration(cal, inertia_kg_m2: float | None = None) -> None:
     print(f"Curve:                 degree {cal.curve_degree}, RMS {cal.curve_rms_nm:.4g} N*m "
           "(this is the model torque_at() uses)")
     print(f"Local gain k_b:        {cal.k_b_nm_per_count:.6g} N*m per current count")
-    # The reaction sensor sees the whole retarding path, so the intercept is brake residual drag
-    # PLUS bearing drag -- which is exactly the friction the wheel feels with the brake off.
-    drag_note = ("brake residual + bearing" if inertia_kg_m2 is None
+    # The static intercept is the brake-off drag that reaches the sensor -- not the wheel's
+    # friction, which only the encoder measures in full (docs/calibration.md assumption 14).
+    drag_note = ("brake-off drag reaching the sensor; not the wheel's friction"
+                 if inertia_kg_m2 is None
                  else "zero by construction: the brake-off run was subtracted")
     print(f"Zero-current drag:     {cal.drag_nm:.5g} N*m ({drag_note})")
     print(f"Points / R2:           {cal.n_points} / {cal.torque_r2:.5f}")
@@ -103,10 +104,10 @@ def print_brake_comparison(cmp_, static_cal, spin_cal) -> None:
     print(f"Shared setpoints:      {cmp_.n_shared}")
     print(f"Shape agreement R2:    {cmp_.shape_r2:.5f} "
           "(scale-free: do both methods see the same curve?)")
-    print(f"Measured wheel J:      {cmp_.inertia_implied_kg_m2:.5g} kg*m^2 "
-          "(from the two methods together)")
+    print(f"Implied wheel J:       {cmp_.inertia_implied_kg_m2:.5g} kg*m^2 "
+          "(from the two methods together; carries the sensor's k)")
     if not math.isnan(cmp_.inertia_ratio):
-        print(f"  vs the J assumed:    {cmp_.inertia_used_kg_m2:.5g} kg*m^2 "
+        print(f"  vs the CAD J:        {cmp_.inertia_used_kg_m2:.5g} kg*m^2 "
               f"(ratio {cmp_.inertia_ratio:.2f})")
     print(f"Sensor-only torque:    {cmp_.offset_nm:+.5g} N*m at brake-off")
     print(f"Local gain k_b:        static {static_cal.k_b_nm_per_count:.6g}, "
@@ -166,7 +167,15 @@ def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,
     plt.close(fig)
 
 
-def print_characterization(ch, brake_cal=None) -> bool:
+def print_brake_check(chk) -> None:
+    print("\n=== Brake check (against its saved calibration) ===")
+    for u, m, e, d in zip(chk.setpoints, chk.measured_nm, chk.expected_nm, chk.deviation_pct):
+        print(f"Setpoint {u:>6}:       {m * 1e3:7.2f} mN*m measured, {e * 1e3:7.2f} calibrated "
+              f"({d:+.1f}%)")
+    print(f"Tolerance:             +/-{chk.tol_pct:g}% per setpoint")
+
+
+def print_characterization(ch, brake_check=None, brake_error: str | None = None) -> bool:
     """The routine result: one friction number, how far to trust it, and a single verdict."""
     print(f"\n=== Wheel characterization{f': {ch.label}' if ch.label else ''} ===")
     print(f"Friction torque:       {ch.friction_mean_nm * 1e3:.3f} +/- {ch.friction_sd_nm * 1e3:.3f} "
@@ -178,15 +187,18 @@ def print_characterization(ch, brake_cal=None) -> bool:
     if ch.expected_range_nm:
         lo, hi = ch.expected_range_nm
         print(f"Expected band:         {lo * 1e3:.3f}-{hi * 1e3:.3f} mN*m")
-    if brake_cal is not None:
-        print(f"Brake (spin-down):     {'calibrated' if brake_cal.valid else 'FAILED'} over setpoints "
-              f"{brake_cal.linear_from_setpoint_raw}-{brake_cal.linear_to_setpoint_raw} linear; "
-              "full result above")
+    if brake_check is not None:
+        print(f"Brake:                 {'matches its calibration' if brake_check.valid else 'FAILED'}"
+              f" (+/-{brake_check.tol_pct:g}%)")
+    elif brake_error:
+        print("Brake:                 check ABORTED (the friction result above is unaffected)")
     for n in ch.notes:
         print(f"Note:                  {n}")
     failures = list(ch.failures)
-    if brake_cal is not None and not brake_cal.valid:
-        failures += [f"brake: {f}" for f in brake_cal.failures]
+    if brake_check is not None and not brake_check.valid:
+        failures += [f"brake: {f}" for f in brake_check.failures]
+    if brake_error:
+        failures.append(f"brake: {brake_error}")
     ok = not failures
     print(f"Verdict:               {'PASS' if ok else 'FAIL'}")
     for f in failures:
