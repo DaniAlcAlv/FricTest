@@ -117,7 +117,7 @@ def characterize(results: list[TrialResult], inertia_kg_m2: float, cfg: Config, 
         notes.append(f"friction {'rose' if trend > 0 else 'fell'} {abs(trend):.1f}% across the run; "
                      "if that repeats, the bearing is still settling or warming")
     if len({d for d in directions if d}) > 1:
-        notes.append("pushes went both ways; push the same way every time (assumption 12)")
+        notes.append("pushes went both ways; push the same way every time (assumption A5)")
     return Characterization(
         label=label, inertia_kg_m2=inertia_kg_m2, n_trials=len(tau),
         friction_nm=tuple(float(x) for x in tau), friction_mean_nm=mean, friction_sd_nm=sd,

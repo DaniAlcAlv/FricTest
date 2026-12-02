@@ -75,7 +75,7 @@ class BrakeCalPoint:
     ascending: bool
     t_s: float = 0.0
     # Torque-vs-speed slope measured *within* this coast-down, where the current is fixed.
-    # NaN means the point carries no speed information (assumption 6 untested).
+    # NaN means the point carries no speed information (assumption A12 untested).
     torque_speed_slope_nm_per_rev_s: float = NAN
     speed_span_rev_s: float = 0.0
 
@@ -119,7 +119,7 @@ class BrakeCalibration:
     k_b_nm_per_count: float
     # Intercept at zero coil current: the brake-off drag that REACHES THE SENSOR (residual
     # particle drag plus bearing drag). Not a measure of the wheel's friction: at ~20 counts it
-    # is within the zero's uncertainty (docs/calibration.md assumption 14). Friction comes from
+    # is within the zero's uncertainty (docs/calibration.md assumption A1). Friction comes from
     # the encoder.
     drag_nm: float
     torque_r2: float
@@ -193,7 +193,7 @@ class SpindownPoint:
     ascending: bool = True
     t_s: float = 0.0
     torque_raw_mean: float = NAN   # sensor reading if present; unused by the fit, kept for compare
-    direction: int = 0             # +1/-1 rotation; unused by the fit, recorded for assumption 12
+    direction: int = 0             # +1/-1 rotation; unused by the fit, recorded for assumption A5
     block: int = 0                 # compare-wheels: each block is referenced to its own baseline
 
 
@@ -293,7 +293,7 @@ def fit_torque_calibration(points: list[TorqueCalPoint], cfg: Config) -> TorqueC
     """Fit tau = k * (r - r0) over the loaded points and test every assumption behind it.
 
     Slipped and discarded points are left out: they measured slip torque, or no load at all,
-    not the applied torque (assumption 9 in docs/calibration.md).
+    not the applied torque (finding F4 in docs/calibration.md).
     """
     good = [p for p in points if not p.excluded]
     if len(good) < 3:
@@ -485,7 +485,7 @@ def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config,
         failures.append("speed independence not tested (no within-point speed spread)")
     elif speed_sens > cfg.brake_speed_residual_tol:
         failures.append(f"torque varies with speed by {speed_sens:.1%} FS over the sampled range "
-                        f"(> {cfg.brake_speed_residual_tol:.0%}); assumption 6 failed")
+                        f"(> {cfg.brake_speed_residual_tol:.0%}); assumption A12 failed")
     if np.isnan(hyst_pct):
         failures.append("hysteresis not tested (no descending leg)")
     elif hyst_pct > cfg.brake_max_hysteresis_pct:
@@ -636,7 +636,7 @@ def compare_wheels(spins_a: list[SpindownPoint], spins_b: list[SpindownPoint],
                      "brake may not be repeating -- interleave the blocks more finely.")
     dirs = {s.direction for s in spins_a + spins_b if s.direction}
     if len(dirs) > 1:
-        failures.append("the two blocks were not all turned the same way (assumption 12)")
+        failures.append("the two blocks were not all turned the same way (assumption A5)")
 
     # Catch a mistyped inertia BEFORE the ratio check blames CAD for it. A wheel cannot carry
     # more inertia than a hoop with all its mass at the rim, so f > 1 is not a shape, it is a
@@ -802,7 +802,7 @@ def compare_brake_methods(static_points: list[BrakeCalPoint],
         notes.append(f"implied J is {ratio:.2f}x the CAD value. It carries the sensor's k, so "
                      "suspect the torque calibration (or its masses) before the CAD model.")
     notes.append(f"intercept {offset:+.5g} N*m is brake-off drag the sensor sees but the "
-                 "spin-down subtracts away -- not the wheel's friction (assumption 14)")
+                 "spin-down subtracts away -- not the wheel's friction (assumption A1)")
 
     return BrakeComparison(
         n_shared=len(x), shape_r2=shape_r2, inertia_implied_kg_m2=j_implied,

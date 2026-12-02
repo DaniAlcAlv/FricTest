@@ -39,7 +39,7 @@ def release_index(speed: np.ndarray) -> int:
 
     Everything before it is the push, which is not a decay. With the brake on, the whole coast
     through the fit window is only a few times longer than the push, so fitting the push with it
-    understates the deceleration badly (docs/calibration.md assumption 13). A 3-sample mean keeps
+    understates the deceleration badly (docs/calibration.md finding F6). A 3-sample mean keeps
     a single noisy sample from being taken as the peak.
     """
     if len(speed) < 3:
@@ -159,7 +159,7 @@ def record_static(sensor: WheelSensor, cfg: Config,
     """Average the torque reading with the wheel held, after letting it settle.
 
     Also checks the encoder did not move: a static calibration point is only valid while the
-    brake holds the load without slipping (assumption 9 in docs/calibration.md). Motion is
+    brake holds the load without slipping (finding F4 in docs/calibration.md). Motion is
     counted from the start of the SETTLE period, not just the averaging window: a mass that
     slips during settling and comes to rest on the floor leaves a perfectly still wheel and an
     unloaded sensor by the time averaging starts.
@@ -203,7 +203,7 @@ class BrakeReading:
     speed_mean_rev_s: float
     n_samples: int
     # Within this coast-down the current is fixed while the speed sweeps, so regressing torque
-    # on speed here is the well-conditioned test of assumption 6 (speed independence).
+    # on speed here is the well-conditioned test of assumption A12 (speed independence).
     torque_speed_slope_raw_per_rev_s: float
     speed_span_rev_s: float
 
@@ -213,7 +213,7 @@ def record_brake_window(sensor: WheelSensor, cfg: Config,
     """Push the wheel and average torque over the window where it is still turning fast enough.
 
     The brake characteristic is only meaningful while it slips: a held brake reports
-    breakaway torque (assumption 7). Aborts if the reading leaves the `guard` band, which the
+    breakaway torque (assumption A11). Aborts if the reading leaves the `guard` band, which the
     caller sets from the sensor's safety fraction of full scale.
     """
     if not sensor.has_torque:
@@ -261,7 +261,7 @@ def rotation_direction(encoder, cfg: Config) -> int:
     """+1 or -1 from the net encoder travel; 0 if it never moved.
 
     Direction is thrown away by every speed calculation here (they all take an absolute value),
-    which silently assumes the rig behaves the same both ways -- assumption 12. Recording it is
+    which silently assumes the rig behaves the same both ways -- assumption A5. Recording it is
     what makes that assumption testable instead of invisible.
     """
     enc = np.asarray(encoder, dtype=np.uint32)
@@ -282,7 +282,7 @@ class SpindownReading:
     current_mean_raw: float
     torque_mean_raw: float        # NaN when there is no torque sensor
     n_samples: int
-    direction: int = 0            # +1/-1, recorded so assumption 12 can be checked
+    direction: int = 0            # +1/-1, recorded so assumption A5 can be checked
     release_t_s: float = 0.0      # time from push detection to the speed peak (end of the push)
     trace: Trial | None = None    # the raw coast-down, kept so the fit can be re-checked later
 
@@ -322,7 +322,7 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
     # confounded and viscous drag is indistinguishable from brake hysteresis.
     lo = max(cfg.spindown_speed_window_rev_s[0], cfg.brake_min_speed_rev_s)
     hi = cfg.spindown_speed_window_rev_s[1]
-    # ...and only AFTER the hand lets go: the push is inside the band too (assumption 13).
+    # ...and only AFTER the hand lets go: the push is inside the band too (finding F6).
     rel = release_index(speed)
     fast = (speed >= lo) & (speed <= hi) & (np.arange(len(speed)) >= rel)
     if fast.sum() < 6:

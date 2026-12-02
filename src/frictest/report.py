@@ -81,7 +81,7 @@ def print_brake_calibration(cal, inertia_kg_m2: float | None = None) -> None:
           "(this is the model torque_at() uses)")
     print(f"Local gain k_b:        {cal.k_b_nm_per_count:.6g} N*m per current count")
     # The static intercept is the brake-off drag that reaches the sensor -- not the wheel's
-    # friction, which only the encoder measures reliably (docs/calibration.md assumption 14).
+    # friction, which only the encoder measures reliably (docs/calibration.md assumption A1).
     drag_note = ("brake-off drag reaching the sensor; not the wheel's friction"
                  if inertia_kg_m2 is None
                  else "zero by construction: the brake-off run was subtracted")

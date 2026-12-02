@@ -172,7 +172,7 @@ def test_brake_speed_independence_passes_when_torque_is_flat_in_speed():
 def test_brake_speed_dependence_is_detected():
     cfg = Config()
     # Torque rises 0.01 N*m per rev/s within each coast-down: over a 2 rev/s span that is
-    # 0.02 N*m, ~28 % of full scale, far above the tolerance. Violates assumption 6.
+    # 0.02 N*m, ~28 % of full scale, far above the tolerance. Violates assumption A12.
     cal = fit_brake_calibration(_with_speed_info(_brake_points(), 0.01), cfg)
     assert not cal.valid
     assert cal.speed_sensitivity > cfg.brake_speed_residual_tol
@@ -459,20 +459,20 @@ def test_spindown_does_not_blame_the_brake_for_viscous_bearing_drag():
     """Bearing drag is speed dependent and lives in every run, including brake-off.
 
     Subtracting the reference's own fast/slow tilt is what keeps it from being reported as a
-    speed-dependent brake -- the assumption-6 failure would otherwise be spurious.
+    speed-dependent brake -- the assumption A12 failure would otherwise be spurious.
     """
     j = 2.0e-3
     cal = fit_brake_calibration(
         calibration.spindown_to_brake_points(_spindowns(j=j, viscous=0.5), j), Config())
     assert cal.speed_sensitivity == pytest.approx(0.0, abs=1e-6)
-    assert not any("assumption 6" in f for f in cal.failures)
+    assert not any("assumption A12" in f for f in cal.failures)
 
 
 def test_spindown_still_detects_a_genuinely_speed_dependent_brake():
     j = 2.0e-3
     cal = fit_brake_calibration(
         calibration.spindown_to_brake_points(_spindowns(j=j, brake_speed_slope=0.02), j), Config())
-    assert any("assumption 6" in f for f in cal.failures)
+    assert any("assumption A12" in f for f in cal.failures)
 
 
 # --------------------------------------------------------------------- method comparison

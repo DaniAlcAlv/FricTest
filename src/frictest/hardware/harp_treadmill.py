@@ -138,8 +138,8 @@ class HarpTreadmill:
         """
         if not self.brake_capable:
             raise BrakeNotAllowedError(
-                "Brake use was not enabled. Open HarpTreadmill(allow_brake=True) "
-                "(CLI: --allow-brake) to command the brake.")
+                "Brake use was not enabled. Open HarpTreadmill(allow_brake=True) to command "
+                "the brake (the CLI does this for every command that needs it).")
         value = max(0, min(int(setpoint_raw), self._cfg.brake_max_setpoint_raw))
         self._dev.write(treadmill.BrakeCurrentSetPoint, value)
 

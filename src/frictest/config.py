@@ -66,7 +66,7 @@ class Config:
     cal_settle_s: float = 1.5            # wait after changing the load before averaging
     cal_average_s: float = 2.0           # averaging window per point
     # Acceptance is set by what the MASSES can explain, not by what the sensor could do with
-    # perfect masses (docs/calibration.md section 5). Lower cal_mass_tolerance_frac if the masses
+    # perfect masses (docs/calibration.md section 3). Lower cal_mass_tolerance_frac if the masses
     # are weighed; the nonlinearity limit scales with it.
     cal_mass_tolerance_frac: float = 0.05
     cal_sensor_nonlinearity_pct: float = 0.1   # RTS datasheet, of rated output
@@ -75,8 +75,8 @@ class Config:
     # Brake driver setpoint -> coil current: electronics, no masses involved, so a strict threshold.
     driver_min_r2: float = 0.999
     # Brake setpoint that holds the wheel during static points. It sets only the brake's capacity:
-    # a held mass loads the sensor with m*g*R whatever the setpoint. ~54-57 mN*m here, so 50 g
-    # holds with ~40 % margin. Kept at or below brake_max_setpoint_raw, which clamps it anyway.
+    # a held mass loads the sensor with m*g*R whatever the setpoint. On the test rig this
+    # extrapolates to ~54-57 mN*m, enough for 50 g. Kept at or below brake_max_setpoint_raw.
     cal_hold_setpoint_raw: int = 24000
     # A loaded point whose deflection is off by more than this fraction of what the points so far
     # predict did not load the sensor -- e.g. a mass that slipped and came to rest on the floor,
@@ -92,7 +92,7 @@ class Config:
     brake_setpoints_raw: tuple[int, ...] = (0, 4000, 8000, 12000, 16000, 20000)
     # Hard clamp on any BrakeCurrentSetPoint write: a backstop that caps the worst case near the
     # sensor's rating, far from destruction. The live guard enforces the real limit
-    # (docs/calibration.md section 4, "Setting the setpoint ceiling").
+    # (docs/calibration.md section 7, "Setting the setpoint ceiling").
     brake_max_setpoint_raw: int = 24000
     brake_safety_fraction_fs: float = 0.7    # abort a sweep beyond this fraction of FS, either sign
     brake_settle_s: float = 0.3          # dwell after changing the setpoint (datasheet response: 8 ms)
@@ -106,7 +106,7 @@ class Config:
     brake_linear_tol_fraction_fs: float = 0.02   # residual band defining the usable linear region
     brake_max_heat_w: float = 3.5        # datasheet: 3.5 slip watts continuous, case max 160 F
 
-    # --- Spin-down brake calibration (no masses, no torque sensor; docs/calibration.md section 9) ---
+    # --- Spin-down brake calibration (no masses, no torque sensor; docs/calibration.md section 5) ---
     # Brake torque from the change in coast-down deceleration: tau_b = J * 2pi * (alpha_u - alpha_0).
     # Absolute scale needs the wheel inertia J; curve shape, knee and hysteresis do not.
     # Wheel properties from the CAD model, in SI units (converted from lb*mm^2: x 4.5359237e-7).
@@ -117,16 +117,19 @@ class Config:
     # Mass moments of inertia about the CAD axes (kg*m^2). Lyy ~= Lzz, so X is the wheel's
     # symmetry (spin) axis and Lxx is the inertia the coast-down sees.
     wheel_inertia_kg_m2: float = 1412.65 * 4.5359237e-7      # spin-axis J used by spin-down (1 lb·mm² = 4.5359237×10⁻⁷ kg·m²)
+    # Second wheel for compare-wheels, same units. Default for --inertia-b; None means the flag
+    # is required. The 1450 here is a placeholder: set it from the second wheel's CAD model.
+    wheel_b_inertia_kg_m2: float | None = 1620 * 4.5359237e-7
     spindown_repeats: int = 2            # coast-downs averaged per setpoint
     spindown_min_r2: float = 0.98        # a coast-down that is not straight is not a clean decay
-    # The brake-off baseline drifts during a sweep (assumption 10), and a baseline at each end
+    # The brake-off baseline drifts during a sweep (finding F7), and a baseline at each end
     # cannot tell drift from scatter, so re-run brake-off every N setpoints and fit the drift out.
     spindown_baseline_every: int = 2
     # Drift across the sweep, as a fraction of the brake-off decay itself. Above this the sweep
-    # is not self-consistent and the fit cannot repair it (docs/calibration.md section 9).
+    # is not self-consistent and the fit cannot repair it (docs/calibration.md section 5).
     spindown_max_baseline_drift_frac: float = 0.10
     # Fit every coast-down over the SAME speed band, so sweep direction and speed cannot be
-    # confounded -- otherwise remanence and speed dependence are inseparable (assumption 11).
+    # confounded -- otherwise remanence and speed dependence are inseparable (finding F8).
     spindown_speed_window_rev_s: tuple[float, float] = (0.5, 2.0)
     spindown_max_speed_mismatch_rev_s: float = 0.25   # up-vs-down mean speed gap worth warning on
     # Assumption 12: the rig behaves the same whichever way the wheel turns. Speeds are absolute
@@ -134,7 +137,7 @@ class Config:
     warn_on_mixed_direction: bool = True
     # --- characterize: the ROUTINE per-wheel check (README "Characterize a wheel") ---
     # Friction from the encoder alone: tau = J * 2pi * |slope|. No masses, no torque sensor (which
-    # can't resolve friction against its zero, assumption 14), no brake unless --check-brake.
+    # can't resolve friction against its zero, assumption A1), no brake unless --check-brake.
     characterize_trials: int = 5
     characterize_min_r2: float = 0.98        # every decay straight = constant (Coulomb) friction
     characterize_max_cv_pct: float = 5.0     # trial-to-trial scatter; a good wheel shows ~3%
@@ -151,7 +154,7 @@ class Config:
     brake_check_setpoints_raw: tuple[int, ...] = (8000, 16000)
     brake_check_tol_pct: float = 10.0        # measured vs calibrated torque, per setpoint
 
-    # --- compare-wheels: validate the CAD inertias dynamically (docs/calibration.md section 10)
+    # --- compare-wheels: validate the CAD inertias dynamically (docs/calibration.md section 6)
     # Swapping in a wheel of known, different J and repeating the brake-difference measurement
     # tests J_b/J_a against CAD. It gives no absolute scale -- the sensor is not involved -- but
     # it is the only check that puts a number on "is the CAD model right about this wheel?".

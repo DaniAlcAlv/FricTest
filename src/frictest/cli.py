@@ -234,7 +234,7 @@ def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True, zero_raw=
                 print(f"\n  The brake cannot hold {m * 1000:.0f} g at setpoint "
                       f"{cfg.cal_hold_setpoint_raw}; it and everything heavier "
                       f"({[f'{x * 1000:.0f} g' for x in skipped]}) are left out of both legs. "
-                      "Drop them from cal_masses_kg (docs/calibration.md assumption 9).")
+                      "Drop them from cal_masses_kg (docs/calibration.md finding F4).")
                 break
         point(0.0, True)                                   # zero at the turnaround
         for m in reversed(masses):
@@ -424,7 +424,7 @@ def _report_direction(cfg, spins) -> None:
     if fwd and rev:
         print(f"\nWARNING: mixed rotation directions ({fwd} forward, {rev} reverse). Bearing "
               "drag, brake drag and the reaction sensor's sign can all differ by direction, so "
-              "this sweep averages two rigs into one curve (assumption 12). Push the same way "
+              "this sweep averages two rigs into one curve (assumption A5). Push the same way "
               "every time, or split the analysis by direction.")
     elif fwd or rev:
         print(f"Rotation: all {fwd or rev} coast-downs {'forward' if fwd else 'reverse'}. "
@@ -451,7 +451,7 @@ def _spindown_order(cfg) -> list[tuple[int, bool]]:
     """Sweep order with brake-off runs interleaved through it, not only at the ends.
 
     A baseline at each end can tell you only that the rig drifted, never by how much at any
-    point in between -- so the drift cannot be subtracted, and assumption 10 either passes or
+    point in between -- so the drift cannot be subtracted, and finding F7 either passes or
     kills the sweep. Sampling it every `spindown_baseline_every` setpoints turns it into a
     correction that `spindown_to_brake_points` fits out.
     """
@@ -557,13 +557,12 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
                     help="also verify the brake against its saved spin-down calibration (6 "
                          "extra pushes), for rigs that use the brake in experiments. The curve "
                          "itself comes from `calibrate-brake --method spindown`, once per rig. "
-                         "This flag IS the brake opt-in (it stands in for --allow-brake).")
+                         "The brake is only driven when this flag is given.")
 
     tq = sub.add_parser("calibrate-torque",
-                        help="calibrate the torque sensor with hanging masses (needs --allow-brake)")
+                        help="calibrate the torque sensor with hanging masses (the brake holds "
+                             "the wheel)")
     _add_common(tq, d)
-    tq.add_argument("--allow-brake", action="store_true",
-                    help="required: the brake must hold the wheel for a static load to reach the sensor")
     tq.add_argument("--radius-mm", type=float, default=d.load_radius_m * 1000,
                     help="radius where the string leaves the wheel; measure as circumference/2pi")
     tq.add_argument("--masses-g", type=float, nargs="+",
@@ -577,9 +576,8 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
     _add_common(ck, d)
 
     br = sub.add_parser("calibrate-brake",
-                        help="calibrate brake setpoint -> current -> torque (needs --allow-brake)")
+                        help="calibrate brake setpoint -> current -> torque")
     _add_common(br, d)
-    br.add_argument("--allow-brake", action="store_true", help="required: this drives the brake")
     br.add_argument("--setpoints", type=int, nargs="+", default=list(d.brake_setpoints_raw))
     br.add_argument("--method", choices=["static", "spindown", "both"], default="static",
                     help="static: brake torque read from the torque sensor (needs a torque "
@@ -597,10 +595,11 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
                                                "the rig's own dynamics (no masses, no sensor)")
     cw.add_argument("--inertia-a", type=float, default=d.wheel_inertia_kg_m2,
                     help="CAD inertia of the wheel currently fitted [kg*m^2]")
-    cw.add_argument("--inertia-b", type=float, required=True,
-                    help="CAD inertia of the second (heavier) wheel [kg*m^2]. This cannot be "
-                         "derived from a mass -- J depends on how the mass is distributed, not "
-                         "how much there is (docs/calibration.md section 3).")
+    cw.add_argument("--inertia-b", type=float, default=d.wheel_b_inertia_kg_m2,
+                    help="CAD inertia of the second wheel [kg*m^2] (default: config "
+                         "wheel_b_inertia_kg_m2). This cannot be derived from a mass -- J "
+                         "depends on how the mass is distributed, not how much there is "
+                         "(docs/calibration.md section 3).")
     cw.add_argument("--mass-b-g", type=float, default=None,
                     help="mass of the second wheel [g]. Optional and unused by the maths; it is "
                          "recorded for provenance and sanity-checks the inertia via J/(m R^2).")
@@ -617,8 +616,6 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
     cw.add_argument("--repeats", type=int, default=d.spindown_repeats, dest="cw_repeats",
                     help="coast-downs per setpoint within a block")
     _add_common(cw, d)
-    cw.add_argument("--allow-brake", action="store_true",
-                    help="required: this drives the brake")
     return p
 
 
@@ -694,11 +691,6 @@ def main(argv=None):
                                       show_plot=show_plot, on_ready=on_ready)
         raise SystemExit(0 if ok else 1)
 
-    if not a.allow_brake:
-        raise SystemExit(
-            "Calibration drives the brake, which can overload the torque sensor "
-            "(see docs/calibration.md section 7). Pass --allow-brake to confirm.")
-
     if a.command == "calibrate-torque":
         cfg = replace(cfg, load_radius_m=a.radius_mm / 1000,
                       cal_masses_kg=tuple(m / 1000 for m in a.masses_g),
@@ -713,6 +705,9 @@ def main(argv=None):
         return
 
     if a.command == "compare-wheels":
+        if a.inertia_b is None:
+            raise SystemExit("compare-wheels needs the second wheel's CAD inertia: pass --inertia-b "
+                             "[kg*m^2] or set wheel_b_inertia_kg_m2 in config.py.")
         cfg = replace(cfg, brake_setpoints_raw=tuple(sorted(set(a.setpoints) | {0})),
                       spindown_repeats=a.cw_repeats)
         store = CsvStore(cfg.output_dir)
@@ -902,7 +897,7 @@ def _brake_guard(cfg, torque_cal) -> tuple[float, float] | None:
     the total torque crossing it, so pre-stress counts -- with its sign. Braking that opposes the
     pre-stress gets more room, braking that adds to it gets less, which a symmetric derating
     around r0 cannot express. Two-sided because the brake reacts the other way when the wheel
-    turns the other way (assumption 12).
+    turns the other way (assumption A5).
     """
     if not torque_cal:
         return None

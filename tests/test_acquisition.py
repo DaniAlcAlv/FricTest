@@ -182,7 +182,7 @@ def test_record_spindown_recovers_brake_torque_without_the_torque_sensor():
     assert off.r2 > 0.98 and on.r2 > 0.98
 
 
-# ------------------------------------------------------------------ assumption 12: direction
+# ------------------------------------------------------------------ assumption A5: direction
 
 def test_rotation_direction_is_signed_and_wrap_safe():
     from frictest.acquisition import rotation_direction
