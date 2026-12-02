@@ -118,8 +118,9 @@ class BrakeCalibration:
     # brake: tau = tau_drag + k_b * i, the LOCAL gain over the linear window below
     k_b_nm_per_count: float
     # Intercept at zero coil current: the brake-off drag that REACHES THE SENSOR (residual
-    # particle drag plus bearing drag). Not the wheel's friction -- the sensor sees only part of
-    # that (docs/calibration.md assumption 14); friction comes from the encoder.
+    # particle drag plus bearing drag). Not a measure of the wheel's friction: at ~20 counts it
+    # is within the zero's uncertainty (docs/calibration.md assumption 14). Friction comes from
+    # the encoder.
     drag_nm: float
     torque_r2: float
     residual_rms_nm: float

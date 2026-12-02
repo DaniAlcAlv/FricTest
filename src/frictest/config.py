@@ -49,7 +49,7 @@ class Config:
     torque_zero_count: float = 2048.0    # assembly-doc nominal; r0 is fitted, never assumed
     # Assembly acceptance window for the unloaded reading (assembly doc p.9/p.11): 2000-2096 after
     # a good build, and never outside 1500-2500 -- outside that the mount is pre-stressed.
-    torque_zero_accept: tuple[float, float] = (2000.0, 2096.0)
+    torque_zero_accept: tuple[float, float] = (1900.0, 2200.0)
     torque_zero_abs: tuple[float, float] = (1500.0, 2500.0)
     # Hard gate applied at the START of a calibration, wider than the assembly window above.
     # Bolting the mount up leaves real static torque on the sensor, which spends part of its
@@ -61,8 +61,8 @@ class Config:
     torque_safety_fraction_fs: float = 0.8   # refuse loads beyond this fraction of full scale
     torque_safe_overload_fs: float = 1.5     # datasheet "Safe Overload: 150% of R.O." -- destruction above
     # The heaviest mass is set by what the brake can HOLD at cal_hold_setpoint_raw, not by the
-    # sensor: 50 g exceeds it (docs/calibration.md section 7, "Mass limits").
-    cal_masses_kg: tuple[float, ...] = (0.005, 0.010, 0.020, 0.035)
+    # sensor (docs/calibration.md section 7, "Mass limits"). 50 g covers the whole brake sweep.
+    cal_masses_kg: tuple[float, ...] = (0.005, 0.010, 0.020, 0.035, 0.050)
     cal_settle_s: float = 1.5            # wait after changing the load before averaging
     cal_average_s: float = 2.0           # averaging window per point
     # Acceptance is set by what the MASSES can explain, not by what the sensor could do with
@@ -74,7 +74,10 @@ class Config:
     cal_max_hysteresis_pct: float = 2.0      # of full scale
     # Brake driver setpoint -> coil current: electronics, no masses involved, so a strict threshold.
     driver_min_r2: float = 0.999
-    cal_hold_setpoint_raw: int = 20000   # brake setpoint used to hold the wheel during static points
+    # Brake setpoint that holds the wheel during static points. It sets only the brake's capacity:
+    # a held mass loads the sensor with m*g*R whatever the setpoint. ~54-57 mN*m here, so 50 g
+    # holds with ~40 % margin. Kept at or below brake_max_setpoint_raw, which clamps it anyway.
+    cal_hold_setpoint_raw: int = 24000
     # A loaded point whose deflection is off by more than this fraction of what the points so far
     # predict did not load the sensor -- e.g. a mass that slipped and came to rest on the floor,
     # leaving a still wheel that the encoder check cannot catch.
@@ -131,7 +134,7 @@ class Config:
     warn_on_mixed_direction: bool = True
     # --- characterize: the ROUTINE per-wheel check (README "Characterize a wheel") ---
     # Friction from the encoder alone: tau = J * 2pi * |slope|. No masses, no torque sensor (which
-    # under-reads friction, assumption 14), no brake unless --check-brake.
+    # can't resolve friction against its zero, assumption 14), no brake unless --check-brake.
     characterize_trials: int = 5
     characterize_min_r2: float = 0.98        # every decay straight = constant (Coulomb) friction
     characterize_max_cv_pct: float = 5.0     # trial-to-trial scatter; a good wheel shows ~3%

@@ -19,7 +19,8 @@ FAST = dict(cal_settle_s=0.05, cal_average_s=0.1)
 
 
 def _wheel():
-    # Holding capacity at setpoint 20000: 0.002 + 7.6e-6 * 5000 = 0.040 N*m (~52 g at R 78.8 mm)
+    # Holding capacity: 0.002 + 7.6e-6 * 5000 = 0.040 N*m (~52 g) at setpoint 20000, and
+    # 0.002 + 7.6e-6 * 6000 = 0.048 N*m (~62 g) at the default hold of 24000 (R 78.8 mm)
     return SimulatedWheel(brake_k_b_nm_per_count=7.6e-6, brake_drag_nm=0.002)
 
 
@@ -68,7 +69,8 @@ def test_a_floor_reading_without_a_retake_is_discarded_not_fitted(tmp_path):
 
 def test_a_mass_the_brake_cannot_hold_stops_the_climb(tmp_path):
     """50 g at a hold of 38.0 mN*m slipped every time. Heavier masses would only slip harder."""
-    cfg = Config(cal_masses_kg=(0.005, 0.010, 0.020, 0.060, 0.070), **FAST)
+    cfg = Config(cal_masses_kg=(0.005, 0.010, 0.020, 0.060, 0.070), cal_hold_setpoint_raw=20000,
+                 **FAST)
     hung = []
 
     def prompt_for(wheel):

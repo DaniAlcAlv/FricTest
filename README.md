@@ -29,7 +29,7 @@ Two test batteries on the real rig (2026-12-01) checked every assumption. In sho
 | --- | --- |
 | **Confirmed** | Friction is constant (decays straight, R² 0.988–0.998, independent of launch speed); the measurement repeats (CV 2.6–3.6 %, two runs within 2.8 %); the CAD `J` agrees with a mass calibration to ~10 %; brake torque is speed-independent; the brake driver is linear |
 | **Found wrong, fixed** | The push leaked into braked fits; the brake-off baseline drifted; the overload guard was one-sided; a mass on the floor was fitted as a valid point; 50 g exceeds the brake's hold |
-| **Open** | The sensor sees only ~60 % of the friction (so friction is taken from the encoder); `k` is known only to ±5 % (the masses); rotation direction has never been varied; the mouse's own load is argued small, not measured |
+| **Open** | Whether the sensor sees all of the friction: its share is 55–122 % depending on which reading is taken as zero (so friction is taken from the encoder); `k` is known only to ±5 % (the masses); rotation direction has never been varied; the mouse's own load is argued small, not measured |
 
 The full list, each assumption with the measurement that would falsify it, is
 [docs/calibration.md](docs/calibration.md) §8.
@@ -154,7 +154,7 @@ every assumption behind these are in [docs/calibration.md](docs/calibration.md) 
 before hanging any mass.**
 
 ```powershell
-frictest calibrate-torque --allow-brake --radius-mm 78.8 --masses-g 5 10 20 35   # 50 g slips the hold
+frictest calibrate-torque --allow-brake --radius-mm 78.8   # 5-50 g; hang 50 g on the usual side only
 frictest calibrate-brake  --allow-brake          # needs a torque calibration first
 frictest calibrate-torque --simulate --allow-brake   # dry run, no hardware
 ```
@@ -318,12 +318,15 @@ implementing `Store`; add metrics in `analysis.py` only.
 - [ ] Confirm the push-phase fix on the rig: `calibrate-brake --method spindown`, and check that
       spin-down and sensor now agree across all setpoints (assumption 13)
 - [x] First real torque calibration (2026-12-01): `k ≈ 4.73e-5 N·m/count` from 5–20 g, reproduced
-      to 1.3 % in two runs. 50 g exceeds the brake's 38.0 mN·m hold and slips, so masses are now 5–35 g
+      to 1.3 % in two runs. 50 g exceeded the brake's 38 mN·m hold at 20000 and slipped. The hold is now 24000
+      (≈ 54–57 mN·m), so the masses are 5–50 g again, with 50 g on the usual side only
 - [ ] Optional, for better than ±5 % on `k`: weigh every calibration load as hung (hanger and
       string included), pass the measured values to `--masses-g`, and lower
-      `cal_mass_tolerance_frac` to match. The "35 g" load acted like 36.8 g and then 39.4 g
-- [ ] Find where the missing ~0.6 mN·m of low-torque goes (docs/calibration.md assumption 14):
-      free every cable on the live side of the sensor and repeat `run`
+      `cal_mass_tolerance_frac` to match. The "35 g" load acted like 36.7–39.5 g
+- [ ] Settle whether the sensor sees all the friction (docs/calibration.md assumption 14). Its
+      share is 55–122 % depending on which reading is taken as zero. Run five trials pushing one
+      way and five the other: that finds the true zero and also tests direction (assumption 12).
+      If a shortfall survives, free every cable on the live side and repeat
 - [ ] **Idea — single-mass "pendulum" torque calibration.** Hang one mass from a pin at a known
       CAD radius `r`; torque is `m·g·r·sin(θ − θ₀)` with θ from the encoder and θ₀ fitted.
       Pulsing the brake lets gravity step the wheel from horizontal toward the bottom on each
