@@ -21,9 +21,9 @@ class AcquisitionError(RuntimeError):
 def check_guard(raw, guard: tuple[float, float] | None) -> None:
     """Abort if a torque reading leaves the safe band.
 
-    The band is two-sided on purpose. The reaction sensor is bipolar about its zero, and on this
-    rig braking drives the counts DOWN -- an `abs(raw) > limit` test, which only ever fires on
-    counts going UP, never armed at all on the 2026-12-01 battery (readings fell to 1524).
+    Two-sided because the reaction sensor is bipolar about its zero: braking drives the counts
+    down or up depending on which way the wheel turns. A one-sided `abs(raw) > limit` test only
+    ever fires on counts going up.
     """
     if guard is None or raw is None:
         return
@@ -37,11 +37,10 @@ def check_guard(raw, guard: tuple[float, float] | None) -> None:
 def release_index(speed: np.ndarray) -> int:
     """Index of the speed peak: where the hand lets go and the free coast-down begins.
 
-    Everything before it is the push, which is not a decay. With the brake off the push is ~5 of
-    ~300 samples and barely matters; with the brake on the whole coast through the fit window can
-    be ~15 samples, and fitting the 4-10 push samples with it made the 16000 setpoint read 0.65x
-    its sensor torque on 2026-12-01 (docs/calibration.md assumption 13). A 3-sample mean keeps a
-    single noisy sample from being taken as the peak.
+    Everything before it is the push, which is not a decay. With the brake on, the whole coast
+    through the fit window is only a few times longer than the push, so fitting the push with it
+    understates the deceleration badly (docs/calibration.md assumption 13). A 3-sample mean keeps
+    a single noisy sample from being taken as the peak.
     """
     if len(speed) < 3:
         return 0
@@ -268,9 +267,7 @@ class SpindownReading:
     n_samples: int
     direction: int = 0            # +1/-1, recorded so assumption 12 can be checked
     release_t_s: float = 0.0      # time from push detection to the speed peak (end of the push)
-    # The raw coast-down, kept so the fit can be re-checked later. On 2026-12-01 the push-phase
-    # bias could only be inferred, because no trace had been stored.
-    trace: Trial | None = None
+    trace: Trial | None = None    # the raw coast-down, kept so the fit can be re-checked later
 
 
 def record_spindown(sensor: WheelSensor, cfg: Config,

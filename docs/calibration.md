@@ -30,6 +30,7 @@ encoder sheet. Every capacity quoted here is taken from those sheets, not assume
 | Brake response (unforced) | 8 ms | B1 sheet |
 | Encoder | AMT102-V, 2048 PPR × 4 = 8192 counts/rev | AMT10 sheet |
 | Wheel radius | ≈ 78.8 mm (495 mm circumference) | BOM; **measure it** |
+| Wheel inertia `J` | **6.41 × 10⁻⁴ kg·m²** (1412.65 lb·mm²), mass 125 g | CAD; agrees with the mass-anchored value to ~10 % (§9) |
 | Torque sensor scale `k` | **4.3–4.75 × 10⁻⁵ N·m/count**. The accepted calibration (all points, 2nd run) gives **4.30**; 5–20 g alone give 4.70 and 4.76 in two runs. The spread is the "35 g" load → rated FS ≈ 1490–1640 counts; ADC rails at ≈ 125–137 % FS | masses, 2026-12-01. Derived numbers below use 4.73 and scale with `k`; weighing the masses settles which end is right (§8, 9b) |
 | Brake holding torque at `cal_hold_setpoint_raw` (20000) | **≈ 38.0 mN·m** → 50 g (38.6) slips; 35 g holds with 40 % margin | sensor, 2026-12-01 |
 | Wheel friction (brake off) | ≈ 1.60–1.64 mN·m by encoder; only ≈ 60 % of it reaches the sensor | two runs, 2026-12-01 (assumption 14) |
@@ -162,8 +163,9 @@ the transducer.
 - **maximum nonlinearity** = largest single residual, as % FS.
 
 A curved response shows up as residuals with a systematic sign pattern (negative at the ends,
-positive in the middle, or vice versa) rather than scattered ones. Pass threshold: **≤ 1 % FS**
-(§5).
+positive in the middle, or vice versa) rather than scattered ones. Pass threshold: what the mass
+tolerance can explain, **≈ 2 % FS** for 5–35 g at ±5 % (§5). With four masses a bend smaller
+than that cannot be told apart from mass error.
 
 ### Assumption 2 — Time invariance within a session
 
@@ -366,14 +368,10 @@ the same as a safe one.
 Two further deviations are expected and are fitted, not ignored:
 
 - **Zero-current drag `τ_drag`** — the intercept. The particles exert some drag even at zero
-  current, typically 1–3 % of rated torque. But note what the intercept actually contains: because
-  the RTS-10 sits in the *whole* retarding path (§1), it reads brake drag **plus shaft bearing
-  drag**. So
-  > `τ_drag` is not the brake's residual alone — it is the total friction the wheel feels with the
-  > brake off.
-
-  That is a feature, not a contamination: it is precisely the quantity the friction measurement is
-  after, obtained here as a by-product and in newton-metres.
+  current, typically 1–3 % of rated torque. Because the RTS-10 sits in the retarding path (§1), the
+  intercept should be brake drag **plus shaft bearing drag**: the friction the wheel feels with the
+  brake off. **It under-reads that on this rig** (~60 %, assumption 14), so it is not used as the
+  friction measurement; the encoder is.
 - **Saturation** — above some current the magnetic circuit saturates and torque stops rising. The
   **saturation knee** is reported as the first setpoint above the linear window, and the gain must
   never be extrapolated past it.
@@ -466,10 +464,11 @@ explicit `valid` flag plus the list of failures, rather than a number the caller
 | Brake linear region | ≥ 2 % FS residual band | The B1 curve bends at both ends, so the fit reports the window it is valid over rather than a single global gain. |
 | Slip power | ≤ 3.5 W | The brake's continuous dissipation rating. Beyond it the case heats and the torque–current curve shifts under you. |
 | Zero return | within max(2 × residual RMS, point noise) | If the zeros disagree by more than both the fit scatter and the reading noise, `r₀` is not constant over the session and the fit is drift-limited. Both floors are needed: with very clean residuals, the scatter alone would flag ordinary noise as drift. |
-| Encoder movement per point | 0 ticks (within `stop_max_ticks`) | Any creep means the brake slipped and that point measured slip torque, not applied torque. The point is rejected, not averaged in. |
+| Encoder movement per point | within `stop_max_ticks`, counted from the start of settling | Any creep means the brake slipped and that point measured slip torque, not applied torque. The point is rejected, and every heavier mass is skipped. |
+| Deflection per point | within `cal_max_point_deviation_frac` (25 %) of what the earlier points predict | Catches a load that never reached the sensor (a mass resting on the floor leaves a still wheel). The point is rejected and offered for a retake. |
 
-These are **starting values**. The hardware is untested (see the README), so expect to tune them on
-the bench; they live in `Config` for that reason.
+These values were set against the two 2026-12-01 batteries on the real rig; they live in `Config`
+so they can be retuned for another rig or another set of masses.
 
 ---
 
@@ -496,9 +495,11 @@ where `Δτ_brake` is the calibrated brake torque (§4) and `Δα` is the change
 deceleration, in rad/s², between the two coast-downs. Note `α = 2π · slope_rev_s2`, since the
 project's slope is in rev/s².
 
-This is a far better route to `J` than weighing or CAD estimation, because it is a direct
-dynamic measurement of the quantity that actually matters, and because it reuses the measurement
-the instrument already makes well.
+This is a direct dynamic measurement of the quantity that matters, but it inherits the sensor's
+scale: `Δτ_brake` comes through `k`, so the result is only as good as the masses (±5 %). In fact
+spin-down plus sensor can only ever fix the **ratio** `J / k`, because `k · Δcounts = J · Δα`. One
+absolute has to come from outside: the masses, or the CAD model. **In routine use `J` is the CAD
+value**, and this route is the cross-check (0.99× CAD on 2026-12-01, good to ~10 %).
 
 ### Friction torque
 
@@ -517,6 +518,10 @@ The friction torque computed this way should agree with the torque the sensor re
 during a brake-off coast-down (§1a says the sensor measures exactly this quantity). The two
 routes are independent — one through `J` and the encoder, one through `k` and the strain gauge —
 so their agreement validates both calibrations at once. A disagreement localises the fault.
+
+**On this rig they disagree:** the sensor reads ~60 % of the encoder's friction, while the two
+agree on brake torques above ~5 mN·m. So the fault is localised to small torques reaching the
+sensor (assumption 14), not to `J` or `k`. That is why friction is taken from the encoder.
 
 ---
 
@@ -615,24 +620,64 @@ From the assembly document, repeated here because it bears on calibration, not j
 
 ## 8. Summary of assumptions
 
-| # | Assumption | Falsified by |
-| --- | --- | --- |
-| 1 | Sensor response is linear | nonlinearity beyond what the mass tolerance explains (≈ 2 % FS for 5–35 g at 5 %), or sign-patterned residuals |
-| 2 | Zero is stable within a session | zero return > residual RMS |
-| 3 | No hysteresis in the load path | up/down gap > 2 % FS |
-| 4 | String tangential and vertical | second order; negligible below ~5° |
-| 5 | Sensor is never overloaded | reading beyond `torque_safety_fraction_fs` |
-| 6 | Brake torque is speed-independent (datasheet: "independent of RPM") | torque-vs-speed swing within a coast-down; slip power above 3.5 W |
-| 7 | Running torque, not breakaway, is measured | — (procedural: always measured while slipping) |
-| 8 | Remanence is avoided by always approaching from zero current | up/down gap > `brake_max_hysteresis_pct` |
-| 8b | ~~The brake has one usable gain~~ — **false for the B1**, which is convex across the whole reachable range; the calibration returns a curve | a degree > 1 curve fit, reported as a note |
-| 9 | Wheel does not slip during a static point | encoder moves more than `stop_max_ticks` from the start of settling; or the deflection is more than `cal_max_point_deviation_frac` off what the earlier points predict (**observed 2026-12-01**: 50 g exceeds the 38.0 mN·m hold; one slipped, landed and was fitted at the zero reading, R² 0.31). A slip now ends the climb; a misplaced load is retaken |
-| 9b | Each nominal mass is the load actually hung | a load the others disagree with, named by the nonlinearity failure (**observed 2026-12-01**: "35 g" acted like 36.8 g in one run and 39.4 g in the next while 5–20 g agreed to 1 %; 5 g acts like 4.6–4.7 g). Accepted up to `cal_mass_tolerance_frac` (5 %); to do better, weigh every load as hung and pass the measured values to `--masses-g` |
-| 10 | Nothing but the brake changes between the paired coast-downs (§9) | brake-off slope drifts across the sweep beyond `spindown_max_baseline_drift_frac` (**observed 2026-11-30**; now interleaved and fitted out); coast-down R2 below `spindown_min_r2` |
-| 11 | Every coast-down is fitted over the same speed band, so sweep direction and speed are not confounded | ascending-vs-descending mean speed gap above `spindown_max_speed_mismatch_rev_s` (**observed 2026-11-30: 24 %**, which made assumptions 6 and 8 inseparable) |
-| 12 | The rig behaves the same whichever way the wheel turns | coast-downs in opposite directions giving different slopes, or a sensor deflection of opposite sign; `direction` is now recorded per trial and per coast-down, and a mixed sweep warns |
-| 13 | A fitted coast-down contains only free decay | slope bias growing with the setpoint against the sensor (**observed 2026-12-01**: 0.80× at 12000, 0.65× at 16000); now fitted from the speed peak on |
-| 14 | All of the wheel's retarding torque crosses the sensor | sensor-vs-encoder friction disagreeing (**observed 2026-12-01, twice**: 60 % and 63 %); open |
+Status, after the two hardware batteries of 2026-12-01 (and one sweep on 2026-11-30):
+
+- **Confirmed**: the rig's data supports it.
+- **Fixed**: the data showed it false, and the code now corrects for it or avoids it.
+- **Open**: untested, or false with the cause unknown.
+- **By argument**: safe from first principles, not measured.
+
+### The routine friction measurement
+
+`frictest characterize` rests on these three alone, which is why it needs no masses.
+
+| # | Assumption | Status | Evidence, or what would falsify it |
+| --- | --- | --- | --- |
+| F1 | Friction is constant (Coulomb), so a coast-down is a straight line | **Confirmed** | Decays straight, R² 0.988–0.998; slope independent of launch speed to 4.2 % over a 1.67× range. Fails `characterize` if any decay has R² < `characterize_min_r2` |
+| F2 | The CAD inertia `J` is right | **Confirmed to ~10 %**; `J` is taken from CAD by decision | Mass-anchored `J` = 0.99× CAD at low brake (§9). A J error cannot explain assumption 14: it would scale friction and brake torques alike, and needs a J *below* CAD, where every unmodelled part adds inertia. A direct falling-mass measurement is **rejected**: the string snatching taut at the end of the drop shock-loads the sensor. `compare-wheels` (brake only, no masses) remains the optional finer test |
+| F3 | The mouse adds no meaningful friction | **Open** (argued) | Head-fixed, 21–25 g, so the bearing load is small; not measured. Test: load the wheel, repeat |
+
+### Calibration (validation only)
+
+| # | Assumption | Status | Evidence, or what would falsify it |
+| --- | --- | --- | --- |
+| 1 | Sensor response is linear | **Confirmed** within mass tolerance | Nonlinearity 1.88 % FS against a 2.02 % limit (§5). Smaller bends are hidden by ±5 % masses |
+| 2 | Zero is stable within a session | **Confirmed** | Zero return 5.7 counts, inside the noise and scatter floor |
+| 3 | No hysteresis in the load path | **Confirmed** | Up/down gap 0.97 % FS (limit 2 %) |
+| 4 | String tangential and vertical | By argument | Second order; negligible below ~5° |
+| 5 | Sensor is never overloaded | **Confirmed** (one direction) | Peak total torque ~32–35 % of rated. Guard now two-sided (§7) |
+| 6 | Brake torque is speed-independent (datasheet: "independent of RPM") | **Confirmed** | Sensor torque flat with speed within each coast-down; slip power ≤ 0.3 W |
+| 7 | Running torque, not breakaway, is measured | By procedure | Always measured while slipping |
+| 8 | Remanence is avoided by always approaching from zero current | **Confirmed** | Brake up/down gap 0.64 % FS (limit 8 %) |
+| 8b | ~~The brake has one usable gain~~ | **False for the B1**; handled | Convex across the reachable range, so the calibration returns a degree 2–3 curve |
+| 9 | Wheel does not slip during a static point | **Fixed** | 50 g exceeds the ~38 mN·m hold; one slipped, landed and was fitted at the zero reading (R² 0.31). Now: slip counted from settling, a deflection check against earlier points, a retake, and a slip ends the climb |
+| 9b | Each nominal mass is the load actually hung | **Open** beyond ±5 % | "35 g" acted like 36.8 g, then 39.4 g; 5–20 g agreed to 1 %. Accepted up to `cal_mass_tolerance_frac`; weigh the loads as hung to do better |
+| 10 | Nothing but the brake changes between paired coast-downs (§9) | **Fixed** | Brake-off decay drifted 108 % of the friction signal across one sweep (2026-11-30). Now interleaved and fitted out |
+| 11 | Every coast-down is fitted over the same speed band | **Fixed** | Ascending/descending speeds differed 24 % (2026-11-30). Now a closed speed band |
+| 12 | The rig behaves the same whichever way the wheel turns | **Open** | Every push so far went one way; the other torque sign was never calibrated. Direction is recorded and a mixed sweep warns |
+| 13 | A fitted coast-down contains only free decay | **Fixed**, fix not yet confirmed on the rig | The push biased braked coast-downs to 0.80× (12000) and 0.65× (16000) of the sensor. Now fitted from the speed peak |
+| 14 | All of the wheel's retarding torque crosses the sensor | **Open** (false as stated) | Sensor sees ~60 % of the friction, twice. Cause unknown; friction is taken from the encoder |
+
+### Assumption 12 — Rotation direction does not matter
+
+Every speed in this project is an absolute value: `analysis.velocity`, `_wait_for_push` and
+`record_spindown` all take `abs(tick_delta(...))`. The wheel is pushed by hand, so direction is
+not controlled either. The result is that **direction was neither constrained nor recorded** — the
+assumption was invisible rather than tested, which is the worst state for an assumption to be in.
+
+It is not obviously true. Bearing drag can differ by direction if a race is loaded unevenly or a
+seal drags. The reaction sensor is bidirectional about its zero, so the *sign* of its deflection
+flips, and with a pre-stressed mount the two directions sit on opposite sides of the pre-stress —
+different parts of the sensor's curve, and only one of them is where the calibration was fitted
+(§3). A sweep that mixes directions averages two rigs into one curve.
+
+`rotation_direction()` now records `+1`/`-1` on every `TrialResult` and `SpindownPoint`. Nothing
+downstream consumes it — the fits still work in absolute speed — so this changes no result. It
+exists so the assumption can be checked at all, and so a mixed sweep says so out loud.
+
+**Falsified by:** pushing the wheel one way for a block of coast-downs and the other way for a
+second block, then comparing the brake-off slopes. A difference beyond the run-to-run scatter
+means direction has to become part of the procedure, not an accident of how the operator pushed.
 
 ### Assumption 13 — The coast-down fit sees only the free decay
 
@@ -678,62 +723,6 @@ residual torque into the sensor; per-trial rest means spread over 13 counts.
 torque in both signs (the single-mass method proposed in the roadmap does exactly this). Until
 then, friction is measured by the encoder, and the sensor is used for brake torques above
 ~5 mN·m.
-
-### Assumption 12 — Rotation direction does not matter
-
-Every speed in this project is an absolute value: `analysis.velocity`, `_wait_for_push` and
-`record_spindown` all take `abs(tick_delta(...))`. The wheel is pushed by hand, so direction is
-not controlled either. The result is that **direction was neither constrained nor recorded** — the
-assumption was invisible rather than tested, which is the worst state for an assumption to be in.
-
-It is not obviously true. Bearing drag can differ by direction if a race is loaded unevenly or a
-seal drags. The reaction sensor is bidirectional about its zero, so the *sign* of its deflection
-flips, and with a pre-stressed mount the two directions sit on opposite sides of the pre-stress —
-different parts of the sensor's curve, and only one of them is where the calibration was fitted
-(§3). A sweep that mixes directions averages two rigs into one curve.
-
-`rotation_direction()` now records `+1`/`-1` on every `TrialResult` and `SpindownPoint`. Nothing
-downstream consumes it — the fits still work in absolute speed — so this changes no result. It
-exists so the assumption can be checked at all, and so a mixed sweep says so out loud.
-
-**Falsified by:** pushing the wheel one way for a block of coast-downs and the other way for a
-second block, then comparing the brake-off slopes. A difference beyond the run-to-run scatter
-means direction has to become part of the procedure, not an accident of how the operator pushed.
-
----
-
-## 10. Comparing two wheels: validating the CAD inertias
-
-`frictest compare-wheels` swaps between two wheels of known CAD inertia and measures the ratio
-dynamically. With the brake torque the same for both,
-
-```
-(J_a + J_fixed) · Δα_a(u)  =  τ_b(u)  =  (J_b + J_fixed) · Δα_b(u)
-          ⇒   J_b / J_a  ≈  Δα_a(u) / Δα_b(u)
-```
-
-Because each wheel's own brake-off run is subtracted inside its own block, **the friction term
-cancels per wheel**. A heavier wheel loads the bearing harder and drags more; that drag never
-reaches the result. This is what makes comparing wheels of different mass legitimate.
-
-### What it gives, and what it cannot
-
-It measures a **ratio**, nothing absolute. The torque sensor takes no part, so no absolute torque
-enters and `k` is untouched. It tests one thing: *are the two CAD models consistent with how the
-rig actually decelerates?* Simulation at the rig's measured 2.4 % trial scatter puts the
-resolution at **≈1.1 % with 10 repeats per setpoint**, so `wheel_compare_tol_pct` defaults to 3 %.
-
-It cannot measure `J_fixed` (brake rotor, shaft, encoder). Solving the same pair for it is
-catastrophic cancellation — `J_fixed` is ~0.02 % of the wheel, and simulation puts the 1σ spread
-at **265–539× the value itself**. The B1 datasheet (11 × 10⁻⁷ lb·in·s²) already bounds it as
-negligible, so the code ignores it rather than fitting it.
-
-### Why the blocks interleave
-
-Blocks run A, B, A, B… rather than all of A then all of B. The brake failed its own repeatability
-check on 2026-11-30, and `τ_b(u)` being equal across blocks is the method's load-bearing
-assumption. Grouping the blocks would let brake drift pose as an inertia difference — precisely
-the quantity being measured. `--blocks` trades wheel swaps against that risk.
 
 ---
 
@@ -830,4 +819,39 @@ catch; disagreement localises the fault without either method having to be assum
 | --- | --- | --- |
 | Shape agreement `R²` | ≥ 0.99 | Scale-free, so it tests the one thing the two methods must agree on regardless of `J`, `k` or `r₀`. Below this, one of them is measuring something that is not brake torque. |
 | Coast-down `R²` | ≥ 0.98 | A clean decay is near-linear in speed. A curved one means the brake is grabbing, the push was too soft, or the wheel was touched. |
-| Implied / assumed `J` | within 2× | Only a note, not a failure: a geometric `J` is expected to be off. The measured value is the one to keep. |
+| Implied / CAD `J` | within 2× | Only a note, not a failure, and a gross check: the implied `J` inherits the sensor's `k` (±5 % from the masses), so it tests the CAD value to ~10 %, not better. Routine use keeps the CAD value; `compare-wheels` is the finer test. |
+
+---
+
+## 10. Comparing two wheels: validating the CAD inertias
+
+`frictest compare-wheels` swaps between two wheels of known CAD inertia and measures the ratio
+dynamically. With the brake torque the same for both,
+
+```
+(J_a + J_fixed) · Δα_a(u)  =  τ_b(u)  =  (J_b + J_fixed) · Δα_b(u)
+          ⇒   J_b / J_a  ≈  Δα_a(u) / Δα_b(u)
+```
+
+Because each wheel's own brake-off run is subtracted inside its own block, **the friction term
+cancels per wheel**. A heavier wheel loads the bearing harder and drags more; that drag never
+reaches the result. This is what makes comparing wheels of different mass legitimate.
+
+### What it gives, and what it cannot
+
+It measures a **ratio**, nothing absolute. The torque sensor takes no part, so no absolute torque
+enters and `k` is untouched. It tests one thing: *are the two CAD models consistent with how the
+rig actually decelerates?* Simulation at the rig's measured 2.4 % trial scatter puts the
+resolution at **≈1.1 % with 10 repeats per setpoint**, so `wheel_compare_tol_pct` defaults to 3 %.
+
+It cannot measure `J_fixed` (brake rotor, shaft, encoder). Solving the same pair for it is
+catastrophic cancellation — `J_fixed` is ~0.02 % of the wheel, and simulation puts the 1σ spread
+at **265–539× the value itself**. The B1 datasheet (11 × 10⁻⁷ lb·in·s²) already bounds it as
+negligible, so the code ignores it rather than fitting it.
+
+### Why the blocks interleave
+
+Blocks run A, B, A, B… rather than all of A then all of B. The brake failed its own repeatability
+check on 2026-11-30, and `τ_b(u)` being equal across blocks is the method's load-bearing
+assumption. Grouping the blocks would let brake drift pose as an inertia difference — precisely
+the quantity being measured. `--blocks` trades wheel swaps against that risk.

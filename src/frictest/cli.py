@@ -134,8 +134,7 @@ def run_torque_calibration(cfg, sensor, store, prompt, show_plot=True, zero_raw=
         """Why a loaded reading cannot be the load, judged against the points so far.
 
         The encoder only sees slip while it happens. A mass that slips while settling and comes
-        to rest on the floor leaves a still wheel and an unloaded sensor -- which passed every
-        check on 2026-12-01 and was fitted as a 50 g point at the zero reading.
+        to rest on the floor leaves a still wheel and an unloaded sensor, which only this catches.
         """
         good = [p for p in points if not p.slipped]
         if mass_kg <= 0 or len({p.mass_kg for p in good}) < 2:
@@ -244,8 +243,7 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
     offset_nm = calibration.zero_offset_to_nm(cfg, zero_raw, k)
     guard = _brake_guard(cfg, torque_cal)
     # Torque is referenced to THIS session's unloaded reading, not to the r0 of a calibration
-    # fitted earlier: the zero wanders by ~10 counts (0.4 mN*m) between sessions, a quarter of
-    # the friction being measured. On 2026-12-01 a bad r0 was reported as 6 mN*m of "drag".
+    # fitted earlier: the zero wanders between sessions by a sizeable fraction of the friction.
     r0 = zero_raw if zero_raw is not None else torque_cal["offset_count"]
     print(f"\nUsing torque calibration k = {k:.6g} N*m/count, zero {r0:.1f} counts "
           f"({'measured now' if zero_raw is not None else 'from the calibration fit'})")
@@ -817,9 +815,8 @@ def _gate_assembly_zero(sensor, cfg, torque_cal=None) -> float | None:
 def _load_torque_cal(out, cfg=None, for_guard=False) -> dict | None:
     """The saved torque calibration, or None if there is none -- or it failed its own checks.
 
-    An invalid calibration's k and r0 are not a rough answer for MEASURING: on 2026-12-01 one
-    with R2 0.31 was silently used, turned a zero error into 6 mN*m of reported "drag", and armed
-    the overload guard with a meaningless scale.
+    An invalid calibration's k and r0 are not a rough answer for MEASURING: a bad r0 turns
+    straight into fake drag, and a bad k into a meaningless overload guard.
 
     With `for_guard`, a calibration that failed only the measurement-grade criteria is still
     returned if its R2 clears `torque_guard_min_r2`: arming a +/-70% band needs k to a few

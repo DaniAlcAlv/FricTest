@@ -32,9 +32,8 @@ class SimulatedWheel:
     def __init__(self, ticks_per_rev=8192, coulomb=0.05, viscous=0.05,
                  push_speed=2.0, noise_ticks=0.0, seed=0, has_torque=True,
                  inertia_kg_m2=2.0e-3,
-                 # Ground truth for the simulator only. 3.45e-5 is full scale over the ADC's
-                 # 2048-count half-range -- a convenient round number, NOT the real amplifier,
-                 # which measured ~4.73e-5 with masses on 2026-12-01. Tests depend on this value.
+                 # Ground truth for the simulator only: a round number, NOT the real amplifier's
+                 # gain (docs/calibration.md section 1). Tests depend on this value.
                  torque_k_nm_per_count=3.45e-5, torque_zero_count=2048.0,
                  torque_noise_counts=0.0,
                  brake_current_per_setpoint=0.25, brake_current_offset_raw=0.0,

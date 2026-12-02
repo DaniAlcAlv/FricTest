@@ -35,12 +35,9 @@ def torque_from_mass(mass_kg: float, cfg: Config) -> float:
 def max_safe_mass_kg(cfg: Config, zero_offset_nm: float = 0.0) -> float:
     """Heaviest mass that keeps the sensor within torque_safety_fraction_fs of full scale.
 
-    `zero_offset_nm` is the assembly pre-stress, and it is subtracted because we do not know
-    which way the hanging mass pulls relative to it. If the two OPPOSE, as the 2026-11-30 brake
-    sweep suggests they do on this rig, the real ceiling is higher by the same amount and this
-    is merely conservative. If they ADD, this is the only thing keeping the mass set legal.
-    Resolving that sign needs one deliberate observation: hang the smallest mass and see whether
-    the reading moves toward 2048 or away from it.
+    `zero_offset_nm` is the assembly pre-stress, subtracted whatever its sign: whether the load
+    adds to it or opposes it depends on which side the mass hangs. If they oppose, this is merely
+    conservative; if they add, it is what keeps the mass set legal.
     """
     budget = cfg.torque_full_scale_nm * cfg.torque_safety_fraction_fs - abs(zero_offset_nm)
     return max(0.0, budget) / (cfg.gravity_m_s2 * cfg.load_radius_m)
@@ -264,9 +261,8 @@ def _worst_load(good: list[TorqueCalPoint], k: float, intercept: float, cfg: Con
     """Name the mass the fit disagrees with most, as the mass it actually behaves like.
 
     A strain gauge rated at 0.1 % nonlinearity does not bend by 2 %; a mislabelled mass, a hanger
-    left uncounted or a string rubbing does. On 2026-12-01 the "35 g" load acted like 36.8 g in one
-    run and 39.4 g in the next while 5-20 g agreed to 1 % -- the load, not the sensor, moved.
-    Stating it as grams points the operator at the scale, not at the electronics.
+    left uncounted or a string rubbing does. Stating it as grams points the operator at the scale,
+    not at the electronics.
     """
     others = {}
     for p in good:
@@ -362,9 +358,8 @@ def nonlinearity_limit_pct_fs(cfg: Config, max_torque_nm: float) -> float:
 
     A mass that is `tol` off puts a residual of up to `tol * tau_max` on the heaviest point,
     which is where it is largest. On top of that sits the sensor's own datasheet nonlinearity.
-    Scaling with the heaviest load keeps the test equally strict if the masses change: a fixed
-    1 % FS failed ~30 % of fault-free runs with 5-35 g masses at 5 % tolerance (simulation), and
-    would be meaninglessly loose for 5-10 g.
+    Scaling with the heaviest load keeps the test equally strict if the masses change; a fixed
+    % FS would be too strict for heavy masses and meaninglessly loose for light ones.
     """
     fs = cfg.torque_full_scale_nm
     return (cfg.cal_mass_tolerance_frac * max_torque_nm / fs * 100
@@ -513,7 +508,7 @@ def baseline_drift(ref: list[SpindownPoint]):
     Returns `(baseline_at, drift_rev_s2_per_s)`. With interleaved brake-off runs the bearing's
     slow wander (warming, settling) is fitted and subtracted per point instead of being averaged
     into a constant that is wrong at both ends of the sweep. With a single baseline, or several
-    taken at the same instant, it degrades to that constant -- the old behaviour.
+    taken at the same instant, it degrades to that constant.
     """
     t = np.array([s.t_s for s in ref], dtype=float)
     a = np.array([s.slope_rev_s2 for s in ref], dtype=float)
