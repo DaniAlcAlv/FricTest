@@ -48,8 +48,8 @@ than reuse them.** Where they appear below they illustrate the method; the code 
 
 | Quantity | Test rig | Varies with | Measured by |
 | --- | --- | --- | --- |
-| Sensor scale `k` | 4.3–4.75 × 10⁻⁵ N·m/count (the spread is one suspect mass, A10). Derived numbers below use 4.73 | sensor and amplifier | `calibrate-torque` |
-| Mount pre-stress | +311 to +326 counts ≈ 15 mN·m, outside the assembly band (F2) | each assembly; changes on re-seating | `check` |
+| Sensor scale `k` | 4.3–4.75 × 10⁻⁵ N·m/count (the spread is one suspect mass, A10). Derived numbers below use 4.73. Against the encoder and CAD J on 2026-12-02: **4.77–4.85 × 10⁻⁵** (§6). A 2026-12-02 mass calibration gave 3.69 × 10⁻⁵; it failed on hysteresis and disagrees with that cross-check by 23 %, so it is not used | sensor and amplifier | `calibrate-torque`; cross-checked by `compare-wheels` traces |
+| Mount pre-stress | +311 to +326 counts ≈ 15 mN·m, outside the assembly band (F2). After re-seating on 2026-12-02: +16 to +50 counts | each assembly; changes on re-seating | `check` |
 | Brake hold at setpoint 20000 | ≈ 38 mN·m (F4) | each brake unit | `calibrate-brake` |
 | Setpoint for 100 % rated current | ≈ 41,500 from the driver board's design (16 V/A sense loop, full-scale ≈ 0.20 A), confirmed by its current read-back (§7) | driver board | coil current with a meter |
 | Wheel friction, brake off | 1.60–1.64 mN·m, two runs | each wheel and bearing | `characterize` |
@@ -190,6 +190,17 @@ The 5 g static points read as 4.3–5.1 g, inside the mass tolerance, so they su
 *Test:* the A5 run settles this too. Locked-in stiction flips sign with direction, so the
 after-stop readings straddle the true zero and their mean finds it, while a bypass or a dead band
 would leave a shortfall both ways. If one survives, free every cable on the live side and repeat.
+
+**Evidence from 2026-12-02: the sensor misses a constant ≈ 0.5 mN·m.** In the `compare-wheels`
+traces (§6, "Sensor against encoder"), the encoder gives 1.30 mN·m of brake-off friction on both
+wheels and the sensor reads 0.83 mN·m (17.4 counts), a **64 %** share. Brake torques of 5–20
+mN·m lie on one line with it. Regressing all 72 coast-downs leaves an intercept of +0.52 mN·m:
+torque the encoder sees and the sensor does not, the same at every setpoint.
+- **Stiction looks unlikely here.** The zero was the brake-off after-stop reading
+  (2079–2083 counts per block), and it matched the session's first zero, 2082, which was taken
+  before any spin.
+- **That leaves a parallel load path or a dead band.** Both give a constant shortfall, and this
+  data cannot tell them apart. The A5 test is still the way to decide.
 
 ---
 
@@ -498,6 +509,40 @@ default setpoints 8000, 12000 and 16000, 2 blocks and 2 repeats, with conditioni
   brake-off runs at 0.95–0.98. The worst are a 16000 run at 0.91 and two 12000 runs on wheel B at
   0.91–0.94. They are kept, because the ratio barely depends on them.
 
+### Sensor against encoder (same run)
+
+Every trace also recorded the torque sensor, so the two instruments can be compared coast-down by
+coast-down. They share no part of the measurement. Encoder: J × 2π × |slope| over the fit window.
+Sensor: the brake-off after-stop reading of that wheel and block minus the mean reading over the
+same window. Braked and unbraked after-stop readings agree (2074–2081 counts), so the brake holds
+no wind-up into the zero.
+
+| Setpoint | Encoder, A | Sensor, A | Encoder, B | Sensor, B |
+| --- | --- | --- | --- | --- |
+| 8000 | 5.64 mN·m | 112 counts | 5.80 mN·m | 115 counts |
+| 12000 | 11.98 mN·m | 246 counts | 11.93 mN·m | 246 counts |
+| 16000 | 19.83 mN·m | 409 counts | 20.47 mN·m | 422 counts |
+
+These are brake torques: braked minus brake-off in the same wheel and block, so friction and zero
+cancel.
+
+| Result | Value |
+| --- | --- |
+| Linearity, all 72 coast-downs (0.6–21 mN·m) | R² **0.998**; residual RMS 0.30 mN·m |
+| Implied `k` (needs CAD J) | **4.77 × 10⁻⁵** from brake torques (R² 0.995); 4.85 × 10⁻⁵ from totals |
+| Implied `k`, wheel A vs B | 4.858 vs 4.848 × 10⁻⁵ (0.2 % apart) |
+| Sensor ÷ encoder at `k` = 4.73 × 10⁻⁵ | **0.96 ± 0.04** per coast-down |
+| Same at `k` = 4.30 × 10⁻⁵, and at 3.69 × 10⁻⁵ | 0.87 ± 0.04, and 0.75 ± 0.03 |
+| Brake-off friction, encoder vs sensor | 1.30 vs 0.83 mN·m: the sensor sees **64 %** (A1, §2) |
+
+- **`k` and J agree independently.** The masses give `k`, and CAD gives J. The two routes meet
+  within 1–3 % at `k` = 4.73 × 10⁻⁵, so both are right to a few %. Spin-down and the sensor alone
+  could only fix J/k. What closes the loop is that the masses and CAD are independent.
+- **One more inertia check.** Each wheel's encoder torque uses its own CAD J, and both give the
+  same `k` to 0.2 %.
+- **The sensor is good for brake torque, not for friction.** It is linear, and within ±4 % of
+  the encoder per reading. But it misses a constant ≈ 0.5 mN·m, about a third of the friction.
+
 ---
 
 ## 7. Safety
@@ -637,9 +682,9 @@ every wheel; the others would need repeating on a second rig before being called
 
 | # | Assumption | Used by | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| A1 | Every retarding torque crosses the sensor | sensor-based friction | **Open** | Sensor's share 55–122 % depending on its zero (F3) |
+| A1 | Every retarding torque crosses the sensor | sensor-based friction | **Contradicted** for friction; holds for brake torque | 12-01: share 55–122 % depending on its zero (F3). 12-02: 64 %, a constant ≈ 0.5 mN·m missing; brake torque linear (R² 0.998) |
 | A2 | Friction is constant (Coulomb) | `characterize` | **Confirmed** | R² 0.988–0.998; slope within 5 % across launch speeds |
-| A3 | The CAD inertia is right | `characterize`, spin-down | **Confirmed to ~10 %** absolute; **to ~2 %** relative between two wheels | Mass-anchored 0.99× and 1.06× CAD; `compare-wheels` J_B/J_A 1.1255 vs CAD 1.1468 (−1.9 %) |
+| A3 | The CAD inertia is right | `characterize`, spin-down | **Confirmed to a few %** absolute; **to ~2 %** relative between two wheels | Mass-anchored 0.99× and 1.06× CAD; `compare-wheels` J_B/J_A 1.1255 vs CAD 1.1468 (−1.9 %); encoder vs mass-calibrated sensor 0.96 ± 0.04 |
 | A4 | The mouse adds no meaningful friction | `characterize` | **Open** (argued) | 21–25 g, head-fixed; not measured |
 | A5 | Rotation direction doesn't matter | everything | **Open** | Every push so far went one way |
 | A6 | The sensor is linear | `calibrate-torque` | **Confirmed** within mass tolerance | Nonlinearity 1.88 % FS (limit 2.02 %) |
@@ -676,7 +721,7 @@ differ.
 | Procedure | Rests on | Status today |
 | --- | --- | --- |
 | `characterize` (routine) | A2–A5, F3 | **Valid.** Two runs agree within 3 % (CV 2.6–3.6 %). It always fitted from the velocity peak, so F6 never touched it. Push the same way every time until A5 is tested |
-| `calibrate-torque` | A6–A10, F1, F2, F4 | **Valid to ±5 % in `k`, one torque sign.** The 2nd 2026-12-01 run is accepted. The new 24000 hold with 50 g is untested |
+| `calibrate-torque` | A6–A10, F1, F2, F4 | **Valid to ±5 % in `k`, one torque sign.** The 2nd 2026-12-01 run is accepted, and the encoder cross-check (§6) agrees with it to 1–3 %. The 2026-12-02 run (`k` 3.69 × 10⁻⁵) failed on hysteresis and is 23 % off the cross-check: repeat it on the re-seated mount |
 | `calibrate-brake` (static) | A11–A13, F5, a valid `k` | **Method valid; the saved 2026-12-01 result is not.** It was converted with run 1's failed torque calibration (`k` = 3.06 × 10⁻⁵, R² 0.31) before the code refused invalid calibrations, so its torques are 35 % low. Its raw counts are sound: refit them, or re-run |
 | `calibrate-brake --method spindown` | A3, A11–A13, F6–F8 | **Not yet valid.** The 2026-12-01 result failed its curve fit because of F6. Re-run with the fix. `--check-brake` needs this calibration |
 | `--method both` | both of the above | **Not yet valid.** It failed shape `R²` (0.989 < 0.99). Its implied `J` of 0.98× CAD is an accident: static torques 35 % low from the wrong `k`, spin-down torques ~35 % low at high setpoints from F6 |
@@ -688,6 +733,7 @@ differ.
 1. `calibrate-torque` at the new 24000 hold, 5–50 g, masses on the usual side: confirms F4's fix.
 2. `calibrate-brake --method both`, now conditioned (F9): confirms F6's fix, replaces the bad
    static result, and makes `--check-brake` usable.
-3. Five `run` trials pushed one way and five the other: tests A5 and resolves A1.
+3. Five `run` trials pushed one way and five the other: tests A5, and tells apart the causes of
+   A1's constant ≈ 0.5 mN·m shortfall.
 4. Weigh the calibration loads as hung: closes A10 and tightens `k` below ±5 %.
 5. If A1 still shows a shortfall, free every cable on the live side and repeat step 3.

@@ -336,10 +336,14 @@ implementing `Store`; add metrics in `analysis.py` only.
 - [ ] Optional, for better than ±5 % on `k`: weigh every calibration load as hung (hanger and
       string included), pass the measured values to `--masses-g`, and lower
       `cal_mass_tolerance_frac` to match. The "35 g" load acted like 36.7–39.5 g
-- [ ] Settle whether the sensor sees all the friction (docs/calibration.md assumption A1). Its
-      share is 55–122 % depending on which reading is taken as zero. Run five trials pushing one
-      way and five the other: that finds the true zero and also tests direction (assumption A5).
+- [ ] Settle why the sensor misses part of the friction (docs/calibration.md assumption A1). On
+      2026-12-02 it saw 64 % (0.83 of 1.30 mN·m), a constant ≈ 0.5 mN·m shortfall, while brake
+      torque matched the encoder within ±4 % (§6). Run five trials pushing one way and five the
+      other: that tells a locked-in stiction from a bypass or dead band, and tests direction (A5).
       If a shortfall survives, free every cable on the live side and repeat
+- [x] Cross-check the sensor against the encoder: on 2026-12-02, 72 coast-downs were linear
+      (R² 0.998) with implied `k` 4.77–4.85 × 10⁻⁵, within 1–3 % of the mass-calibrated 4.73 ×
+      10⁻⁵. So CAD `J` and `k` agree independently
 - [ ] **Idea — single-mass "pendulum" torque calibration.** Hang one mass from a pin at a known
       CAD radius `r`; torque is `m·g·r·sin(θ − θ₀)` with θ from the encoder and θ₀ fitted.
       Pulsing the brake lets gravity step the wheel from horizontal toward the bottom on each
@@ -347,9 +351,9 @@ implementing `Store`; add metrics in `analysis.py` only.
       only produces the unloading branch; it stalls where the torque equals static friction
       (which measures breakaway friction for free); a mass-off pass is needed to subtract wheel
       imbalance; `m·g·r` must stay under the hold torque
-- [ ] Re-seat the torque sensor mount. ~320 counts is **far outside the assembly acceptance
-      window** (2000–2096). It spends sensor budget before the brake applies any, and a friction
-      dead band in the bolted joint is one candidate for assumption A1
+- [x] Re-seat the torque sensor mount. It was ~320 counts off, **far outside the assembly
+      acceptance window** (2000–2096); after re-seating on 2026-12-02 the zero sits at +16 to +50
+      counts. The friction shortfall (A1) remained, so the old pre-stress alone does not explain it
 - [x] Hang the masses on the side that loads the sensor in the same sign as the measurement. A
       mass's sign depends only on which side it hangs; braking's depends on which way the wheel
       turns. On 2026-12-01 both drove the counts **down** (masses on the usual side, every push
