@@ -672,52 +672,6 @@ def spindown_to_brake_points(spins: list[SpindownPoint],
     return out
 
 
-@dataclass(frozen=True)
-class BrakeCheck:
-    """Routine verification: does the brake still produce the torque its calibration says?"""
-    setpoints: tuple[int, ...]
-    measured_nm: tuple[float, ...]
-    expected_nm: tuple[float, ...]
-    deviation_pct: tuple[float, ...]
-    tol_pct: float
-    valid: bool
-    failures: tuple[str, ...] = ()
-
-
-def check_brake(spins: list[SpindownPoint], inertia_kg_m2: float, saved: dict | None,
-                cfg: Config) -> BrakeCheck:
-    """Compare a few coast-downs with the saved spin-down brake calibration.
-
-    `saved` is the calibration as stored (`brake_spindown_calibration.json`). Expected torque is
-    taken through the saved driver model from the SETPOINT, because a setpoint is what an
-    experiment commands: a drifting driver is as much a fault as a drifting brake.
-    """
-    tol = cfg.brake_check_tol_pct
-    if saved is None or not saved.get("valid", False):
-        why = ("no brake calibration found" if saved is None
-               else "the saved brake calibration failed its own checks")
-        return BrakeCheck((), (), (), (), tol, False,
-                          (f"{why}; run `frictest calibrate-brake --method spindown` on this "
-                           "rig first",))
-    by: dict[int, list[float]] = {}
-    for p in spindown_to_brake_points(spins, inertia_kg_m2):
-        if p.setpoint_raw:
-            by.setdefault(p.setpoint_raw, []).append(p.torque_nm)
-    sps = sorted(by)
-    measured = [float(np.mean(by[u])) for u in sps]
-    expected = [float(np.polyval(saved["curve_coeffs"],
-                                 saved["current_per_setpoint"] * u + saved["current_offset_raw"]))
-                for u in sps]
-    dev = [100 * (m / e - 1) if e > 0 else NAN for m, e in zip(measured, expected)]
-    failures = [f"setpoint {u}: {m * 1e3:.2f} mN*m measured, {e * 1e3:.2f} calibrated "
-                f"({d:+.1f}%, tolerance +/-{tol:g}%)"
-                for u, m, e, d in zip(sps, measured, expected, dev) if not abs(d) <= tol]
-    if not sps:
-        failures.append("no braked coast-down was recorded")
-    return BrakeCheck(tuple(sps), tuple(measured), tuple(expected), tuple(dev), tol,
-                      not failures, tuple(failures))
-
-
 def compare_brake_methods(static_points: list[BrakeCalPoint],
                           spins: list[SpindownPoint],
                           inertia_used_kg_m2: float,

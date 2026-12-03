@@ -13,9 +13,10 @@ line, and Newton's law for rotation turns its slope into a torque:
 ```
 
 So the routine measurement needs only the encoder and the wheel's CAD inertia: no masses, no
-torque sensor. The tool beeps, you push, it records until the wheel stops (plus 2 s at rest),
-fits the decay from the speed peak on, and repeats. `frictest characterize` turns five such
-trials into a friction in mN·m with a PASS/FAIL verdict.
+calibration. The tool beeps, you push, it records until the wheel stops, fits the decay from the
+speed peak on, and repeats. `frictest characterize` takes a series of such pushes, brake-off and
+braked, and turns each into a torque twice: from the encoder slope and `J`, and from the torque
+sensor with the datasheet's nominal `k`. It ends with a PASS/FAIL verdict.
 
 The rig also has a reaction torque sensor (RTS-10) and a magnetic particle brake (Placid B1). The
 sensor is used to validate the method and to calibrate the brake, for rigs that use the brake as
@@ -47,7 +48,7 @@ pip install -e ".[dev]"
 
 | Command | What it does | Needs |
 | --- | --- | --- |
-| **`frictest characterize`** | **Routine, per wheel:** health check, friction in mN·m, PASS/FAIL. `--check-brake` also verifies the brake against its calibration | nothing (the wheel's CAD `J`); `--check-brake` needs the rig's brake calibration |
+| **`frictest characterize`** | **Routine, per wheel:** health check, pushes brake-off and at two brake setpoints, torque in mN·m from the encoder and the sensor, PASS/FAIL | nothing (the wheel's CAD `J`, the sensor's nominal `k`) |
 | `frictest run` | Raw coast-down trials in rev/s² (the default; `frictest --trials 5` still works) | nothing |
 | `frictest check` | Weight-free hardware self-test, brake included (gentle setpoints) | nothing |
 | `frictest calibrate-torque` | Raw counts -> N·m | known masses |
@@ -67,56 +68,69 @@ frictest --help                        # or: frictest <subcommand> --help
 
 ### Characterize a wheel (the routine)
 
-This is all a regular calibration needs. Five coast-downs, a couple of minutes, no masses:
+This is all a regular calibration needs: about ten pushes, a few minutes, no masses.
 
 ```powershell
-frictest characterize --label rig3-wheelA                  # friction only
-frictest characterize --label rig3-wheelA --check-brake    # rigs that use the brake in experiments
+frictest characterize --label rig3-wheelA                     # 4 brake-off + 6000 and 12000 x 3
+frictest characterize --label rig3-wheelA --condition         # condition the brake first (F9)
+frictest characterize --setpoints none                        # brake-off only (4 pushes)
 frictest characterize --inertia 9.1e-4 --expect-mnm 1.4 1.9   # another wheel type, with its band
 ```
 
-```
-=== Wheel characterization: rig3-wheelA ===
-Friction torque:       1.643 +/- 0.043 mN*m  (CV 2.6%, 5 trials)
-Wheel inertia J:       0.00064077 kg*m^2 (sets the scale: friction is only as right as J)
-Decay linearity:       worst trial R2 0.9877
-Verdict:               PASS
-```
+**The sequence.** The default order is `0 0 | 6000 ×3 | 0 | 12000 ×3 | 0`:
+- brake-off pushes open the sequence, and one follows each setpoint, so the bearing's drift is
+  fitted and subtracted at each braked push's own time (F7);
+- each level change drops the brake to zero for `brake_cooldown_s`, then ramps it up;
+- `--brake-off-pushes`, `--setpoints` and `--repeats` change it.
 
-Friction is `J · 2π · |slope|`, from the encoder alone. The torque sensor is not used for it: on
-this rig its zero is uncertain by about the size of the friction signal, so its share of the
-friction comes out anywhere from 55 % to 122 % (docs/calibration.md F3, A1). The verdict fails
-only on what makes the number wrong:
+`--condition` first takes the brake once through the setpoints, up and back, with one unrecorded
+push each. It is off by default; use it on a brake that has rested, whose first rising leg reads
+low (F9).
 
+**Each push, in torque by two routes:**
+
+| | Encoder | Torque sensor |
+| --- | --- | --- |
+| Formula | `J · 2π · \|slope\|` | `k · \|coasting − rest\|` |
+| Measures | everything that retards the wheel | what crosses the sensor |
+| Scale from | the wheel's CAD `J` | nominal `k` = 4.95 × 10⁻⁵ N·m/count |
+
+- **The sensor's zero is each push's own rest reading:** `characterize_rest_s` with the wheel
+  still, in that push's brake state, taken before the beep so no hand is on the wheel.
+- **Nominal `k` is 10 in·oz at 1.36 mV/V**, the average of RTS-10 certificates, through a gain
+  chain of 256 (`torque_rated_output_mv_per_v`, `torque_chain_gain`). One sensor can differ from
+  the average by about 5 %. A mass calibration, if the rig has a valid one, is printed alongside
+  but not used (docs/calibration.md §1).
+- **Braked pushes are also given brake-only**, minus the brake-off value at that time.
+
+**The table.** One row per setpoint: coil current, the encoder and sensor totals, the brake-only
+torques, sensor ÷ encoder, the CV and the worst R².
+- **Brake-off, sensor ÷ encoder is the share of the friction the sensor sees.** It was about two
+  thirds on the test rig (A1), so a low brake-off ratio is expected, not a fault.
+- **Braked rows compare brake-only torque**, which crosses the sensor in full. They should sit
+  near 1, within the ±5 % of the nominal `k`.
+
+**The verdict fails only on what makes the encoder numbers wrong:**
 - a decay that is not straight (`characterize_min_r2`);
-- trials that disagree (`characterize_max_cv_pct`, 5 %);
+- brake-off pushes that disagree (`characterize_max_cv_pct`, 5 %);
+- brake-only torques that disagree at a setpoint (`characterize_brake_max_cv_pct`, 10 %);
 - friction outside `--expect-mnm`.
 
-Drift across the run and mixed push directions are reported, not failed. Set `--expect-mnm` (or
-`characterize_friction_range_mnm`) once from a few good wheels of a type. Without it, PASS means
-the measurement is sound, not that the wheel is like the others.
+The sensor never fails it. Drift across the run and mixed push directions are reported, not
+failed. Set `--expect-mnm` (or `characterize_friction_range_mnm`) once from a few good wheels of
+a type. Without it, PASS means the measurement is sound, not that the wheel is like the others.
 
-Results go to `characterization.json` in the session folder.
+**Output** in the session folder:
+- `characterization.json`: the levels, every push and the verdict;
+- `characterization_pushes.csv`: one row per push;
+- `characterization.png`: torque per push and per setpoint;
+- `push_NN_u<setpoint>.csv`: the raw traces.
 
-#### Rigs that use the brake
+If the run is stopped, `characterization.json` keeps the pushes taken so far.
 
-The brake's setpoint → torque curve belongs to the **rig** (brake and driver), not to the wheel,
-so it is calibrated once per rig and only *verified* in routine use:
-
-```powershell
-frictest calibrate-brake --method spindown   # once per rig, and after reassembly
-frictest characterize --label rig3-wheelA --check-brake    # routine: friction + brake check
-```
-
-`--check-brake` adds 6 pushes at `brake_check_setpoints_raw`: 8000 up, 16000, 8000 back down,
-with brake-off runs between them so drift is fitted out. It compares
-the measured brake torque with the saved calibration and fails beyond `brake_check_tol_pct`
-(±10 %) at either setpoint, or if the rig has no valid brake calibration yet. A brake failure
-is reported as such, separately from the wheel's friction, and the friction result is saved
-before the check starts, so an aborted check cannot lose it.
-
-`characterize` drives the brake only when `--check-brake` is given. The overload guard is armed only if the output folder holds a torque calibration; without one the
-run says so.
+**Safety:** the brake is driven only when setpoints are given. The overload guard
+(`torque_safe_interval`) is armed whenever a sensor is connected. 12000 is under half the
+setpoint clamp (24,900).
 
 ---
 
@@ -221,7 +235,7 @@ frictest calibrate-brake --method both        # run both, and measure J
 | Fails if | the sensor zero drifted, the mount is pre-stressed, the gain is wrong | `J` is wrong, or something other than the brake changed between runs |
 
 The spin-down route needs **no masses and no torque sensor**, which is why it is the one to
-use for each brake rig, and the one `characterize --check-brake` verifies against. Curve shape — convexity, the saturation knee, hysteresis, speed dependence — comes out of the
+use for each brake rig. Curve shape — convexity, the saturation knee, hysteresis, speed dependence — comes out of the
 slope differences alone and does not depend on `J` at all; `J` only sets the absolute scale, and
 the default is the CAD value in `config.py` (`wheel_inertia_kg_m2` = 6.408e-4 kg·m², from Lxx = 1412.648 lb·mm² about the spin axis; mass 125 g, volume 135228.18 mm³). Override with `--inertia`.
 

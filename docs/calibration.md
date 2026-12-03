@@ -1,8 +1,8 @@
 # Calibration: theory and assumptions
 
 > **Not the routine.** Characterizing a wheel needs none of the calibrations here:
-> `frictest characterize` takes friction from the encoder and the wheel's CAD inertia, with no
-> masses (README, §2). This document is the *validation* behind that shortcut.
+> `frictest characterize` takes torque from the encoder and the wheel's CAD inertia, and from the
+> sensor with the datasheet's nominal `k`, with no masses (README, §2). This document is the *validation* behind that shortcut.
 
 How FricTest turns encoder counts into a friction torque, raw sensor counts into newton-metres, and
 the brake setpoint into a known torque. Two kinds of statement run through it:
@@ -150,16 +150,28 @@ that limit. *Remedy on the test rig:* re-seat the mount.
 τ_friction = J · 2π · |slope|        [N·m]        slope in rev/s²
 ```
 
-`characterize` fits each coast-down from its **velocity peak** to the stop, above `fit_min_rev_s`,
-so the hand's push is never in the fit (unlike the spin-down calibration before F6). Five trials,
-the encoder alone, no masses and no torque sensor.
+`characterize` takes a series of pushes: 4 brake-off and 3 at each of setpoints 6000 and 12000,
+in the order `0 0 | 6000 ×3 | 0 | 12000 ×3 | 0`, so brake-off runs span the sequence (F7).
+Conditioning (F9) is optional, with `--condition`.
+- **Fit band:** every coast-down is fitted over the same band as the spin-down calibration
+  (`spindown_speed_window_rev_s`, 0.5–2 rev/s), from the speed peak on, so the push is never in
+  the fit (F6, F8).
+- **Encoder:** each push gives `J · 2π · |slope|`, the total retarding torque. A braked push is
+  also given brake-only, minus the brake-off value fitted at that push's time.
+- **Sensor:** each push also gives `k_nominal · |coasting − rest|`.
+  - The zero is the still-wheel reading in the same brake state, taken just before the beep,
+    which avoids F3's zero problem push by push.
+  - `k_nominal` = 4.95 × 10⁻⁵ comes from the datasheet: 10 in·oz at 1.36 mV/V, a gain chain of
+    256, 4096 counts (§1). It is good to about ±5 % per sensor.
 
 | Verdict | Threshold | Why |
 | --- | --- | --- |
-| Every decay straight | R² ≥ `characterize_min_r2` (0.98) | A curved decay means friction is not constant, or the wheel was touched (A2) |
-| Trials agree | CV ≤ `characterize_max_cv_pct` (5 %) | A good wheel shows ~3 %; more means intermittent rubbing or inconsistent pushes |
+| Every decay straight | R² ≥ `characterize_min_r2` (0.98) | A curved decay means the torque is not constant, or the wheel was touched (A2) |
+| Brake-off pushes agree | CV ≤ `characterize_max_cv_pct` (5 %) | A good wheel shows ~3 %; more means intermittent rubbing or inconsistent pushes |
+| Brake-only torques agree, per setpoint | CV ≤ `characterize_brake_max_cv_pct` (10 %) | The brake repeats to ~3 % at 8000–12000 and ~8 % at 4000 (2026-12-03) |
 | Like the others of its type | within `--expect-mnm`, if set | Without a band, PASS says the measurement is sound, not that the wheel is normal |
-| Drift across the run | > 5 % is a **note** | With five trials it is mostly noise; drift that repeats means the bearing is settling or warming |
+| Sensor ÷ encoder | reported, never failed | Brake-off it is the friction share the sensor sees (A1: 64–70 % at `k` 4.73 × 10⁻⁵, so about 67–73 % at the nominal `k`); braked it should be near 1 within the nominal `k`'s ±5 % |
+| Drift across the run | > 5 % is a **note** | With few pushes it is mostly noise; drift that repeats means the bearing is settling or warming, or brake drag (F9) |
 | Mixed push directions | a **note** | See A5 |
 
 ### What the routine rests on
@@ -167,7 +179,7 @@ the encoder alone, no masses and no torque sensor.
 **A2 — Friction is constant (Coulomb), so a coast-down is a straight line.** **Confirmed:** decays
 straight at R² 0.988–0.998, and the slope changes under 5 % across launch speeds within a run
 (0.8 % over 1.2× in run 1, 4.3 % over 1.4× in run 2), with no consistent sign. That is one wheel;
-`characterize` re-checks straightness on every trial of every wheel.
+`characterize` re-checks straightness on every push of every wheel.
 
 **A3 — The CAD inertia is right.** `J` sets the scale, so friction is only as right as `J`.
 **Confirmed to ~10 %:** the mass-anchored `J` was 0.99× and 1.06× CAD at brake setpoints 4000 and
@@ -452,9 +464,6 @@ encoder and the CAD `J` (A3). It works before any masses exist, and since it sha
 with the static method, running both is a genuine cross-check. The curve's *shape* is independent
 of `J`, which enters only as a scale factor. What is lost: the zero-current drag, removed with the
 friction by construction, and absolute accuracy beyond `J`'s.
-
-This is the calibration `characterize --check-brake` verifies against: it pushes at 0, 8000, 16000
-and 8000 again and fails beyond `brake_check_tol_pct` (10 %) of this curve.
 
 ### Findings
 
@@ -817,10 +826,10 @@ differ.
 
 | Procedure | Rests on | Status today |
 | --- | --- | --- |
-| `characterize` (routine) | A2–A5, F3 | **Valid.** Two runs agree within 3 % (CV 2.6–3.6 %). It always fitted from the velocity peak, so F6 never touched it. Push the same way every time until A5 is tested |
+| `characterize` (routine) | A2–A5, F6–F8; nominal `k` for the sensor columns | **Valid, but the new push sequence is not yet run on hardware.** The old brake-off-only version agreed within 3 % across two runs (CV 2.6–3.6 %). The new one fits the same 0.5–2 rev/s band as the validated spin-down calibration. Push the same way every time until A5 is tested |
 | `calibrate-torque` | A6–A10, F1, F2, F4 | **Valid to ±5 % in `k`, one torque sign.** The 2nd 2026-12-01 run is accepted, and the encoder cross-check (§6) agrees with it to 1–3 %. The 2026-12-02 run (`k` 3.69 × 10⁻⁵) failed on hysteresis and is 23 % off the cross-check: repeat it on the re-seated mount. The 2026-12-03 run (`k` 4.17 × 10⁻⁵) passed but is 12 % low from the heavy "35 g" (A10); don't use it |
 | `calibrate-brake` (static) | A11–A13, F5, a valid `k` | **Method valid; the saved 2026-12-03 result is 12 % low.** Its shape and hysteresis are sound, but it was converted with that day's 4.17 × 10⁻⁵ (A10). Multiply its torques by 1.134, or re-run with a sound `k`. The 2026-12-01 result is 35 % low for the same reason (`k` 3.06 × 10⁻⁵) |
-| `calibrate-brake --method spindown` | A3, A11–A13, F6–F8 | **Valid.** The 2026-12-03 result passed with F6 fixed and the brake conditioned, and it agrees with the static method within 7 % (§5). `--check-brake` can use it |
+| `calibrate-brake --method spindown` | A3, A11–A13, F6–F8 | **Valid.** The 2026-12-03 result passed with F6 fixed and the brake conditioned, and it agrees with the static method within 7 % (§5) |
 | `--method both` | both of the above | **Valid.** On 2026-12-03 the shape R² was 0.998, and the implied `J` is 1.004 × CAD at `k` 4.73 × 10⁻⁵ (0.89 at the run's `k`) |
 | `compare-wheels` | A3, A5, F7, F9 | **Valid.** On 2026-12-02 it gave J_B/J_A within 1.9 % of CAD (2 blocks, conditioned). Each pair scatters by ±4 %, so use more repeats for a tighter ratio |
 | Overload guard | F1, F2, a near-valid `k` | **Valid**, two-sided |
@@ -829,7 +838,9 @@ differ.
 
 1. Weigh the calibration loads as hung, the "35 g" first, then repeat `calibrate-torque` at the
    24000 hold with 5–50 g: closes A10, tests 50 g against F4's fix, and should land near 4.73 × 10⁻⁵.
-2. `characterize --check-brake` against the 2026-12-03 spin-down calibration.
+2. The new `characterize` on the test rig. Its braked sensor ÷ encoder should be about 1.05: the
+   rig's own sensor is 1.4252 mV/V against the nominal 1.36, so the nominal `k` (4.95 × 10⁻⁵)
+   reads 4.7 % above the rig's 4.73 × 10⁻⁵. Its brake-off share should be about 67–73 %.
 3. Five `run` trials pushed one way and five the other: tests A5, and tells apart the causes of
    A1's constant ≈ 0.5 mN·m shortfall.
 4. Find the rig sensor's own certificate (by serial) and the board's amplifier gain: with them,

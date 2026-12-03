@@ -163,24 +163,35 @@ class Config:
     # Assumption 12: the rig behaves the same whichever way the wheel turns. Speeds are absolute
     # values and pushes are by hand, so a sweep that mixes directions silently averages the two.
     warn_on_mixed_direction: bool = True
+    # --- Nominal torque-sensor scale: no masses (docs/calibration.md section 1) ---
+    # k = full scale / (rated output * chain gain * ADC counts). The rated output is the average
+    # of RTS-10 calibration certificates at 10 in-oz; one unit differs from it by ~5%. The chain
+    # gain is G * V_exc / V_ref of the board's amplifier and ADC. No document gives it: 256 is
+    # inferred from the test rig, where k = 4.73e-5 (encoder-verified twice) and its certificate
+    # (1.4252 mV/V) need 255.8. Change it here once the board's schematic confirms it.
+    torque_rated_output_mv_per_v: float = 1.36
+    torque_chain_gain: float = 256.0
+    torque_adc_counts: int = 4096        # 12-bit
+
     # --- characterize: the ROUTINE per-wheel check (README "Characterize a wheel") ---
-    # Friction from the encoder alone: tau = J * 2pi * |slope|. No masses, no torque sensor (which
-    # can't resolve friction against its zero, assumption A1), no brake unless --check-brake.
-    characterize_trials: int = 5
+    # Pushes with the brake off, then at each setpoint, with brake-off pushes spread through the
+    # sequence so drift is subtracted (F7). Each push gives its torque from the encoder,
+    # tau = J * 2pi * |slope|, and, with a sensor, k_nominal * (coasting - rest reading).
+    characterize_brake_off_pushes: int = 4
+    characterize_setpoints_raw: tuple[int, ...] = (6000, 12000)   # () = brake-off only
+    characterize_repeats: int = 3            # pushes per braked setpoint
+    characterize_rest_s: float = 0.5         # still-wheel reading before each push: its zero
     characterize_min_r2: float = 0.98        # every decay straight = constant (Coulomb) friction
-    characterize_max_cv_pct: float = 5.0     # trial-to-trial scatter; a good wheel shows ~3%
-    # Drift across the run is reported, not failed: with 5 trials it is mostly noise. Drift that
+    characterize_max_cv_pct: float = 5.0     # brake-off scatter; a good wheel shows ~3%
+    # Brake-only torque scatter per setpoint. The brake repeats less well than the bearing: ~3%
+    # at 8000-12000 on the test rig, ~8% at 4000.
+    characterize_brake_max_cv_pct: float = 10.0
+    # Drift across the run is reported, not failed: with few pushes it is mostly noise. Drift that
     # repeats in the same direction means the bearing is still settling or warming.
     characterize_warn_trend_pct: float = 5.0
     # Expected friction for this wheel type [mN*m], or None. Set it once from a few good wheels;
     # it is what turns "the numbers look fine" into "this wheel is like the others".
     characterize_friction_range_mnm: tuple[float, float] | None = None
-    # --check-brake: VERIFY the brake against its saved spin-down calibration, don't recalibrate.
-    # The curve belongs to the rig (brake + driver), so it is calibrated once per rig with
-    # `calibrate-brake --method spindown`; routine use only confirms it still holds. One run per
-    # setpoint, with brake-off runs interleaved: 6 pushes.
-    brake_check_setpoints_raw: tuple[int, ...] = (8000, 16000)
-    brake_check_tol_pct: float = 10.0        # measured vs calibrated torque, per setpoint
 
     # --- compare-wheels: validate the CAD inertias dynamically (docs/calibration.md section 6)
     # Swapping in a wheel of known, different J and repeating the brake-difference measurement
@@ -191,6 +202,12 @@ class Config:
     # Cross-check between the two methods (fit of sensor torque against measured deceleration).
     compare_min_shape_r2: float = 0.99   # scale-free: do both methods see the same curve?
     compare_max_inertia_ratio: float = 2.0   # beyond this, the geometric J estimate was way off
+
+    @property
+    def torque_k_nominal_nm_per_count(self) -> float:
+        """Sensor scale from the datasheet: ~4.95e-5 N*m/count at the defaults."""
+        return self.torque_full_scale_nm / (self.torque_rated_output_mv_per_v * 1e-3
+                                            * self.torque_chain_gain * self.torque_adc_counts)
 
     @property
     def brake_max_setpoint_raw(self) -> int:

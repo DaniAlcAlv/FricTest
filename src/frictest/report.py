@@ -167,43 +167,76 @@ def plot_trials(trials: list[Trial], results: list[TrialResult], cfg: Config,
     plt.close(fig)
 
 
-def print_brake_check(chk) -> None:
-    print("\n=== Brake check (against its saved calibration) ===")
-    for u, m, e, d in zip(chk.setpoints, chk.measured_nm, chk.expected_nm, chk.deviation_pct):
-        print(f"Setpoint {u:>6}:       {m * 1e3:7.2f} mN*m measured, {e * 1e3:7.2f} calibrated "
-              f"({d:+.1f}%)")
-    print(f"Tolerance:             +/-{chk.tol_pct:g}% per setpoint")
+def _mnm(x: float) -> str:
+    return "      -" if not math.isfinite(x) else f"{x * 1e3:7.3f}"
 
 
-def print_characterization(ch, brake_check=None, brake_error: str | None = None) -> bool:
-    """The routine result: one friction number, how far to trust it, and a single verdict."""
+def print_characterization(ch, mass_k: float | None = None) -> bool:
+    """The routine result: torques per setpoint by both routes, and a single verdict."""
     print(f"\n=== Wheel characterization{f': {ch.label}' if ch.label else ''} ===")
     print(f"Friction torque:       {ch.friction_mean_nm * 1e3:.3f} +/- {ch.friction_sd_nm * 1e3:.3f} "
-          f"mN*m  (CV {ch.friction_cv_pct:.1f}%, {ch.n_trials} trials)")
-    print(f"  per trial (mN*m):    {', '.join(f'{x * 1e3:.3f}' for x in ch.friction_nm)}")
-    print(f"Wheel inertia J:       {ch.inertia_kg_m2:.5g} kg*m^2 (sets the scale: friction is "
-          "only as right as J)")
-    print(f"Decay linearity:       worst trial R2 {ch.min_r2:.4f}")
+          f"mN*m  (encoder, CV {ch.friction_cv_pct:.1f}%, {len(ch.friction_nm)} brake-off pushes)")
+    print(f"  per push (mN*m):     {', '.join(f'{x * 1e3:.3f}' for x in ch.friction_nm)}")
+    print(f"Wheel inertia J:       {ch.inertia_kg_m2:.5g} kg*m^2 (sets the encoder scale)")
+    print(f"Sensor scale k:        {ch.k_nm_per_count:.4g} N*m/count (nominal, from the datasheet)")
+    if mass_k is not None:
+        print(f"  mass calibration:    {mass_k:.4g} N*m/count on this rig (not used; "
+              f"nominal / mass = {ch.k_nm_per_count / mass_k:.3f})")
+    print("\nSetpoint  current   n   encoder   sensor   |  brake only:  encoder   sensor  "
+          "sensor/enc   CV     R2 min")
+    print("                          (mN*m)    (mN*m)   |               (mN*m)    (mN*m)")
+    for lv in ch.levels:
+        cv = lv.encoder_cv_pct if lv.setpoint_raw == 0 else lv.encoder_brake_cv_pct
+        ratio = "      -" if not math.isfinite(lv.sensor_over_encoder) \
+            else f"{lv.sensor_over_encoder:7.2f}"
+        print(f"{lv.setpoint_raw:>8} {lv.current_mean_raw:8.1f} {lv.n:3d} {_mnm(lv.encoder_mean_nm)}"
+              f"  {_mnm(lv.sensor_mean_nm)}   |             {_mnm(lv.encoder_brake_mean_nm)}"
+              f"  {_mnm(lv.sensor_brake_mean_nm)}    {ratio}  {cv:5.1f}%  {lv.min_r2:.4f}")
+    off = next((lv for lv in ch.levels if lv.setpoint_raw == 0), None)
+    if off is not None and math.isfinite(off.sensor_over_encoder):
+        print(f"\nBrake-off, the sensor sees {off.sensor_over_encoder:.0%} of the friction the "
+              "encoder measures (about two thirds on the test rig: assumption A1). Braked rows "
+              "compare brake-only torque, which crosses the sensor in full: near 1, within the "
+              "nominal k's +/-5%.")
     if ch.expected_range_nm:
         lo, hi = ch.expected_range_nm
         print(f"Expected band:         {lo * 1e3:.3f}-{hi * 1e3:.3f} mN*m")
-    if brake_check is not None:
-        print(f"Brake:                 {'matches its calibration' if brake_check.valid else 'FAILED'}"
-              f" (+/-{brake_check.tol_pct:g}%)")
-    elif brake_error:
-        print("Brake:                 check ABORTED (the friction result above is unaffected)")
     for n in ch.notes:
         print(f"Note:                  {n}")
-    failures = list(ch.failures)
-    if brake_check is not None and not brake_check.valid:
-        failures += [f"brake: {f}" for f in brake_check.failures]
-    if brake_error:
-        failures.append(f"brake: {brake_error}")
-    ok = not failures
-    print(f"Verdict:               {'PASS' if ok else 'FAIL'}")
-    for f in failures:
+    print(f"Verdict:               {'PASS' if ch.valid else 'FAIL'}")
+    for f in ch.failures:
         print(f"  - {f}")
-    return ok
+    return ch.valid
+
+
+def plot_characterization(ch, save_to: Path | None = None, show: bool = True) -> None:
+    """Per-push torque by both routes, and the per-setpoint means against setpoint."""
+    fig, (ax_p, ax_l) = plt.subplots(1, 2, figsize=(11, 4))
+    idx = [p.index for p in ch.pushes]
+    ax_p.plot(idx, [p.encoder_nm * 1e3 for p in ch.pushes], "o", label="encoder (J * 2pi * slope)")
+    ax_p.plot(idx, [p.sensor_nm * 1e3 for p in ch.pushes], "s", mfc="none", label="sensor (k * counts)")
+    for p in ch.pushes:
+        ax_p.annotate(str(p.setpoint_raw), (p.index, p.encoder_nm * 1e3), fontsize=7,
+                      textcoords="offset points", xytext=(0, 5), ha="center")
+    ax_p.set(xlabel="push", ylabel="torque (mN*m)", title="Each push (label: setpoint)")
+    ax_p.xaxis.set_major_locator(MaxNLocator(integer=True))
+    ax_p.legend()
+    u = [lv.setpoint_raw for lv in ch.levels]
+    ax_l.errorbar(u, [lv.encoder_mean_nm * 1e3 for lv in ch.levels],
+                  yerr=[(lv.encoder_sd_nm if math.isfinite(lv.encoder_sd_nm) else 0) * 1e3
+                        for lv in ch.levels], fmt="o-", capsize=3, label="encoder")
+    ax_l.errorbar(u, [lv.sensor_mean_nm * 1e3 for lv in ch.levels],
+                  yerr=[(lv.sensor_sd_nm if math.isfinite(lv.sensor_sd_nm) else 0) * 1e3
+                        for lv in ch.levels], fmt="s--", mfc="none", capsize=3, label="sensor")
+    ax_l.set(xlabel="brake setpoint", ylabel="total torque (mN*m)", title="Per setpoint")
+    ax_l.set_ylim(bottom=0)
+    ax_l.legend()
+    fig.tight_layout()
+    if save_to:
+        fig.savefig(save_to, dpi=120)
+    if show:
+        plt.show()
+    plt.close(fig)
 
 
 def print_wheel_comparison(cmp_) -> None:

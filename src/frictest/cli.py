@@ -59,12 +59,78 @@ def run(cfg, sensor, store, show_plot=True, on_ready=None):
 # ------------------------------------------------------------------ routine characterization
 
 
-def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -> bool:
-    """The routine per-wheel check: health, friction in N*m, optional brake, one verdict.
+def characterize_order(n_off: int, setpoints, repeats: int) -> list[int]:
+    """The push sequence: brake-off pushes first, then each setpoint, brake-off ones spread after.
 
-    Deliberately small. Everything here needs no masses and no torque calibration: friction comes
-    from the encoder and the wheel's CAD J. The method itself is validated separately, once per
-    rig design (README "Validation"); this answers only "is this wheel working as expected?".
+    One brake-off push follows each of the last setpoints, as far as `n_off` allows, so the
+    brake-off friction is sampled across the whole sequence and its drift can be subtracted from
+    every braked push at that push's own time (F7). The rest open the sequence. For 4 brake-off
+    pushes and (6000, 12000) x 3: 0 0 6000 6000 6000 0 12000 12000 12000 0.
+    """
+    sps = [u for u in dict.fromkeys(setpoints) if u > 0]
+    trailing = min(len(sps), max(n_off - 1, 0))
+    seq = [0] * (n_off - trailing)
+    for i, u in enumerate(sps):
+        seq += [u] * repeats
+        if i >= len(sps) - trailing:
+            seq.append(0)
+    return seq
+
+
+def record_characterization(cfg, sensor, seq, store=None, on_ready=None, guard=None,
+                            records=None) -> list:
+    """Record every push of `seq`, each with its own rest reading as the sensor's zero.
+
+    The rest reading is taken with the wheel still, in the push's own brake state, BEFORE the
+    beep, so no hand is on the wheel: with the brake on, a hand pressing on a held wheel would
+    load the sensor directly. Appends to `records` as it goes, so an abort keeps what was taken.
+    """
+    records = [] if records is None else records
+    t0, current = time.perf_counter(), 0
+    uses_brake = any(seq)            # a brake-off-only run never touches the brake
+    try:
+        for n, u in enumerate(seq, 1):
+            if uses_brake and u != current:
+                sensor.set_brake(0)
+                time.sleep(cfg.brake_cooldown_s)          # zero-current dwell between levels
+                if u:
+                    sensor.set_brake(u, on_step=_ramp_guard(sensor, guard))
+                    time.sleep(cfg.brake_settle_s)
+                    _check_brake_drawing(sensor, cfg, u)
+                current = u
+            rest = (float(selftest._sample_torque(sensor, cfg, cfg.characterize_rest_s).mean())
+                    if sensor.has_torque else float("nan"))
+            what = "brake off" if u == 0 else f"setpoint {u}"
+            print(f"\nPush {n}/{len(seq)} ({what}): after the beep, give the wheel one push "
+                  "and let go.")
+            report.beep()
+            if on_ready:
+                on_ready()
+            r = record_spindown(sensor, cfg, guard=guard)
+            _check_interlock(sensor)
+            if store is not None and r.trace is not None:
+                store.save_trial(r.trace, f"push_{n:02d}_u{u}")
+            records.append(analysis.PushRecord(
+                setpoint_raw=u, t_s=time.perf_counter() - t0, slope_rev_s2=r.slope_rev_s2,
+                r2=r.r2, speed_mean_rev_s=r.speed_mean_rev_s, current_mean_raw=r.current_mean_raw,
+                direction=r.direction, torque_rest_raw=rest, torque_coast_raw=r.torque_mean_raw))
+            flag = "" if r.r2 >= cfg.characterize_min_r2 else "   <- not a straight decay"
+            dq = (f"   torque {r.torque_mean_raw - rest:+.1f} counts from rest"
+                  if sensor.has_torque else "")
+            print(f"  slope {r.slope_rev_s2:+.4f} rev/s^2   R2 {r.r2:.4f}{dq}{flag}")
+    finally:
+        if uses_brake:
+            sensor.set_brake(0)
+    return records
+
+
+def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -> bool:
+    """The routine per-wheel check: health, a series of pushes brake-off and braked, one verdict.
+
+    Every push is turned into torque twice, needing no masses and no torque calibration: from
+    the encoder with the wheel's CAD J, and from the sensor with the datasheet's nominal k. The
+    method is validated separately, once per rig design (docs/calibration.md); this answers
+    "is this wheel working as expected, and what torques does it see?".
     """
     import json
 
@@ -86,48 +152,42 @@ def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -
               "failures": [f"health: {c.name}: {c.detail}" for c in failed]})
         return False
 
-    results, _ = run(replace(cfg, n_trials=a.trials), sensor, store, show_plot=show_plot,
-                     on_ready=on_ready)
+    store.save_config(cfg)
+    store.save_session(_session_meta(sensor))
+    setpoints = tuple(u for u in a.setpoints if u > 0)
+    seq = characterize_order(a.brake_off_pushes, setpoints, a.repeats)
+    guard = cfg.torque_safe_interval if sensor.has_torque else None
+    k = cfg.torque_k_nominal_nm_per_count
+    print(f"\n=== Pushes: {len(seq)} ({a.brake_off_pushes} brake-off"
+          + (f"; {a.repeats} at each of {', '.join(map(str, setpoints))}" if setpoints else "")
+          + ") ===")
+    if a.condition and setpoints:
+        condition_brake(replace(cfg, brake_conditioning=True, brake_setpoints_raw=setpoints),
+                        sensor, on_ready=on_ready, guard=guard)
+
+    records = []
+    try:
+        record_characterization(cfg, sensor, seq, store=store, on_ready=on_ready, guard=guard,
+                                records=records)
+    except AcquisitionError as e:
+        # Keep what was taken: the pushes so far, raw, with why the run stopped.
+        save({"label": a.label, "valid": False, "health": health, "aborted": str(e),
+              "records": [dataclasses.asdict(r) for r in records]})
+        raise
+
     expect = tuple(x / 1000 for x in a.expect_mnm) if a.expect_mnm else None
-    ch = analysis.characterize(results, a.inertia, cfg, label=a.label, expected_range_nm=expect)
-    record = {**ch.__dict__, "health": health}
-    # Saved now, before the optional brake check, so an aborted check cannot lose the friction.
-    save({**record, "brake_check": "pending" if a.check_brake else None})
-
-    brake_check, brake_error = None, None
-    if a.check_brake:
-        print("\n=== Brake check (spin-down, no masses) ===")
-        try:
-            brake_check = run_brake_check(cfg, sensor, store, a.inertia, on_ready=on_ready)
-            report.print_brake_check(brake_check)
-        except (AcquisitionError, ValueError, SystemExit) as e:
-            brake_error = f"check aborted: {e}"
-            print(f"\n{brake_error}")
-
-    ok = report.print_characterization(ch, brake_check, brake_error)
-    save({**record, "valid": ok,
-          "brake_check": None if brake_check is None else brake_check.__dict__,
-          "brake_error": brake_error})
+    ch = analysis.characterize(records, a.inertia, k, cfg, label=a.label,
+                               expected_range_nm=expect)
+    mass = _load_torque_cal(cfg.output_dir)
+    mass_k = abs(mass["k_nm_per_count"]) if mass else None
+    ok = report.print_characterization(ch, mass_k)
+    save({**dataclasses.asdict(ch), "health": health, "mass_calibration_k": mass_k})
+    import pandas as pd
+    pd.DataFrame([dataclasses.asdict(p) for p in ch.pushes]).to_csv(
+        store.dir / "characterization_pushes.csv", index=False)
+    report.plot_characterization(ch, save_to=store.dir / "characterization.png", show=show_plot)
     print(f"\nData saved to {store.dir}")
     return ok
-
-
-def run_brake_check(cfg, sensor, store, inertia_kg_m2, on_ready=None):
-    """A short spin-down at a couple of setpoints, compared with the saved brake calibration.
-
-    Brake-off runs bracket and split the braked ones, so drift is fitted out exactly as in the
-    full calibration; one run per setpoint keeps it to a handful of pushes.
-    """
-    saved = load_calibration(cfg.output_dir, "brake_spindown")
-    if saved is None or not saved.get("valid", False):
-        # Nothing to compare against: say so without making the operator push the wheel.
-        return calibration.check_brake([], inertia_kg_m2, saved, cfg)
-    _gate_assembly_zero(sensor, cfg)
-    short = replace(cfg, brake_setpoints_raw=(0, *cfg.brake_check_setpoints_raw),
-                    spindown_repeats=1, spindown_baseline_every=2)
-    spins = record_spindowns(short, sensor, on_ready=on_ready, guard=cfg.torque_safe_interval,
-                             store=store, tag="brakecheck")
-    return calibration.check_brake(spins, inertia_kg_m2, saved, cfg)
 
 
 # ------------------------------------------------------------------ torque sensor calibration
@@ -523,6 +583,11 @@ def _add_common(p, d):
     p.add_argument("--no-plot", action="store_true")
 
 
+def _setpoint_or_none(s: str) -> int:
+    """A brake setpoint, or `none` (read as 0, which characterize drops: brake-off only)."""
+    return 0 if s.lower() == "none" else int(s)
+
+
 def build_parser(d: Config) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Measure wheel friction from velocity decay.")
     sub = p.add_subparsers(dest="command")
@@ -536,21 +601,28 @@ def build_parser(d: Config) -> argparse.ArgumentParser:
                        help="torque sensor: auto-detect (default), or force on/off")
 
     ch = sub.add_parser("characterize",
-                        help="ROUTINE: is this wheel OK? Friction in mN*m with a PASS/FAIL "
-                             "verdict. No masses; the brake only with --check-brake")
+                        help="ROUTINE: is this wheel OK? Pushes brake-off and braked, each turned "
+                             "into torque by the encoder and the sensor, with a PASS/FAIL verdict. "
+                             "No masses, no calibration")
     _add_common(ch, d)
-    ch.add_argument("--trials", type=int, default=d.characterize_trials)
+    ch.add_argument("--brake-off-pushes", "--trials", type=int, dest="brake_off_pushes",
+                    default=d.characterize_brake_off_pushes,
+                    help="pushes with the brake off (default: %(default)s), spread through the "
+                         "sequence")
+    ch.add_argument("--setpoints", nargs="+", default=list(d.characterize_setpoints_raw),
+                    type=_setpoint_or_none, metavar="SETPOINT",
+                    help="brake setpoints (default: %(default)s); `none` for brake-off only")
+    ch.add_argument("--repeats", type=int, default=d.characterize_repeats,
+                    help="pushes per braked setpoint (default: %(default)s)")
+    ch.add_argument("--condition", action="store_true",
+                    help="first take the brake once through the setpoints, up and back, with one "
+                         "unrecorded push each (finding F9). Off by default")
     ch.add_argument("--inertia", type=float, default=d.wheel_inertia_kg_m2,
                     help="this wheel's CAD inertia J [kg*m^2] (default: the config wheel)")
     ch.add_argument("--label", default="", help="name of this wheel/rig, recorded in the result")
     ch.add_argument("--expect-mnm", type=float, nargs=2, metavar=("LO", "HI"),
                     default=d.characterize_friction_range_mnm,
                     help="friction band expected for this wheel type [mN*m]; outside it FAILs")
-    ch.add_argument("--check-brake", action="store_true",
-                    help="also verify the brake against its saved spin-down calibration (6 "
-                         "extra pushes), for rigs that use the brake in experiments. The curve "
-                         "itself comes from `calibrate-brake --method spindown`, once per rig. "
-                         "The brake is only driven when this flag is given.")
 
     tq = sub.add_parser("calibrate-torque",
                         help="calibrate the torque sensor with hanging masses (the brake holds "
@@ -690,8 +762,11 @@ def _main(argv=None):
         raise SystemExit(0 if ok else 1)
 
     if a.command == "characterize":
-        kw = dict(_sim_calibration_kwargs(), inertia_kg_m2=a.inertia)   # sim: the wheel asked for
-        with _open_sensor(a, cfg, allow_brake=a.check_brake, **kw) as sensor:
+        # sim: the wheel asked for, with a sensor at the nominal k
+        kw = dict(_sim_calibration_kwargs(), inertia_kg_m2=a.inertia,
+                  torque_k_nm_per_count=cfg.torque_k_nominal_nm_per_count)
+        braked = any(u > 0 for u in a.setpoints)
+        with _open_sensor(a, cfg, allow_brake=braked, **kw) as sensor:
             if not a.simulate:
                 print(f"Board on {sensor.port}")
             on_ready = (lambda: threading.Timer(0.3, sensor.push).start()) if a.simulate else None
