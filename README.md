@@ -163,17 +163,23 @@ frictest calibrate-torque --simulate          # dry run, no hardware
 Both commands drive the brake. Per the datasheets in
 [docs/datasheets/](docs/datasheets/), the brake (Placid B1, 16 oz-in = 0.113 N·m at full current)
 outranges the torque sensor (RTS-10, 10 in-oz = 0.0706 N·m) by 1.6×, and at full current exceeds
-even the sensor's 150 % safe overload — so full-scale brake current would destroy the sensor.
-The firmware `EnableTorqueLimit` interlock is kept on, sweeps abort when the reading leaves
-±`brake_safety_fraction_fs` of full scale around the **true zero** (2048 counts), setpoints are
-clamped, and the brake is released on exit including on error.
+even the sensor's 150 % safe overload. The brake only sets a capacity (the sensor sees the
+applied torque, up to that capacity), so a stationary wheel is safe, but driving the wheel against
+a full-current brake would destroy the sensor.
+The firmware `EnableTorqueLimit` interlock is kept on. `check`, every calibration and
+`compare-wheels` release the brake and stop when the reading leaves `torque_safe_interval`
+(500–3500 counts, about ±100 % of full scale). Every setpoint is clamped to
+`brake_safe_current_fraction` (60 %) of the B1's rated current (setpoint ≈ 41,500, from the
+driver board's design), i.e. 24,900. That clamp protects the brake, not the sensor, which relies on
+the interval and on the firmware interlock (100–3995 counts). Every setpoint increase is ramped
+over `brake_ramp_s` (2 s), with the torque checked between steps; releases are immediate. The
+brake is released on exit, including on error.
 
 Every calibration begins by measuring the unloaded reading. Beyond
 `torque_zero_max_deviation_raw` (±500 counts) it refuses to run and asks for the wheel to be
-reassembled. Within it, the guard band counts that static torque *with its sign*: the sensor is
-rated on the *total* torque crossing it, so braking that adds to the pre-stress gets less room and
-braking that opposes it gets more. The offset does not bias the brake measurements themselves:
-those are differences, so a constant pedestal cancels.
+reassembled. The safe interval is in absolute counts, so it already counts that static torque
+*with its sign*. The offset does not bias the brake measurements themselves: those are
+differences, so a constant pedestal cancels.
 
 > Converting counts to N·m needs the amplifier gain, which only `calibrate-torque` can supply.
 > `torque_zero_count` (2048) fixes the *zero*, not the scale — see
@@ -347,9 +353,12 @@ implementing `Store`; add metrics in `analysis.py` only.
       compare `k`. Untested so far, and needed before pushing the wheel the other way, which
       puts braking on that side of zero (assumption A5). The single-mass idea above gives both
       signs in one run
-- [x] Check `brake_max_setpoint_raw` (24000) against the measured brake curve: it caps the worst
-      case at ≈ rated torque, far from destruction, so it stays as a backstop
-      (docs/calibration.md §7, "Setting the setpoint ceiling")
+- [x] Check `brake_max_setpoint_raw` against the measured brake curve: at the 24,900 clamp a
+      driven wheel reaches ≈ 106–121 % of rated, over rated but under the 150 % safe overload, so
+      the live torque guard is what stops it (docs/calibration.md §7, "Setting the setpoint
+      ceiling")
+- [ ] Measure the coil current at one setpoint to confirm `brake_rated_setpoint_raw` (41,500)
+      and that the fitted brake is the 12 V B1
 - [x] Report friction in N·m: `frictest characterize` (from the CAD `J`)
 - [ ] Set `characterize_friction_range_mnm` from a few good wheels of each type
 - [ ] Run `compare-wheels` against a second wheel to validate the CAD inertia to ~1%. Every

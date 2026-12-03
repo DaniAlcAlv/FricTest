@@ -13,7 +13,9 @@ from typing import Self
 
 import numpy as np
 
+from ..config import Config
 from ..models import Sample
+from .base import ramp_brake
 
 _U32 = 2**32
 _TWO_PI = 2 * np.pi
@@ -38,7 +40,10 @@ class SimulatedWheel:
                  torque_noise_counts=0.0,
                  brake_current_per_setpoint=0.25, brake_current_offset_raw=0.0,
                  brake_k_b_nm_per_count=0.0, brake_drag_nm=0.0,
-                 brake_saturation_nm=0.113, allow_brake=True, max_setpoint_raw=24000):
+                 brake_saturation_nm=0.113, allow_brake=True,
+                 max_setpoint_raw=Config().brake_max_setpoint_raw,
+                 # No ramp by default, so unit tests stay fast; the CLI passes cfg.brake_ramp_s.
+                 brake_ramp_s=0.0, brake_ramp_step_s=Config().brake_ramp_step_s):
         self.ticks_per_rev = ticks_per_rev
         self.coulomb, self.viscous, self.push_speed = coulomb, viscous, push_speed
         self.noise_ticks = noise_ticks
@@ -56,6 +61,7 @@ class SimulatedWheel:
         self.brake_saturation_nm = brake_saturation_nm
         # Mirrors HarpTreadmill's clamp, so the simulator models the safety behaviour too.
         self.max_setpoint_raw = max_setpoint_raw
+        self.brake_ramp_s, self.brake_ramp_step_s = brake_ramp_s, brake_ramp_step_s
         self._rng = np.random.default_rng(seed)
         self._pos = 0.0        # rev
         self._v = 0.0          # rev/s
@@ -75,11 +81,17 @@ class SimulatedWheel:
 
     # --- actuation -------------------------------------------------------------
 
-    def set_brake(self, setpoint_raw: int) -> None:
+    def _write_setpoint(self, value: int) -> None:
+        self._advance()
+        self._setpoint = value
+
+    def set_brake(self, setpoint_raw: int, on_step=None) -> None:
+        """Same clamp and ramp as HarpTreadmill.set_brake."""
         if not self.brake_capable:
             raise RuntimeError("Brake use was not enabled on this simulated wheel.")
-        self._advance()
-        self._setpoint = max(0, min(int(setpoint_raw), self.max_setpoint_raw))
+        ramp_brake(self._write_setpoint, self._setpoint,
+                   max(0, min(int(setpoint_raw), self.max_setpoint_raw)),
+                   self.brake_ramp_s, self.brake_ramp_step_s, on_step)
 
     def apply_static_load(self, torque_nm: float) -> None:
         """Hang a calibration mass: applies a constant torque about the axis."""

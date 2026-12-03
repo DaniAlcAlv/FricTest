@@ -10,7 +10,7 @@ import pytest
 matplotlib.use("Agg")      # the calibration saves its plot; no display in a test run
 
 from frictest import calibration
-from frictest.cli import _brake_guard, _load_torque_cal, run_torque_calibration
+from frictest.cli import _load_torque_cal, run_torque_calibration
 from frictest.config import Config
 from frictest.hardware import SimulatedWheel
 from frictest.storage import CsvStore
@@ -85,25 +85,25 @@ def test_a_mass_the_brake_cannot_hold_stops_the_climb(tmp_path):
     assert cal.r2 > 0.999                          # the held points still calibrate
 
 
-def test_the_prestress_ceiling_stops_the_climb_but_keeps_the_points(tmp_path):
-    """Hitting the derated ceiling used to SystemExit and throw every point away."""
+def test_a_mass_that_leaves_the_safe_interval_releases_the_brake_and_stops(tmp_path):
+    """No mass ceiling is computed up front: the live interval is the limit."""
     cfg = Config(cal_masses_kg=(0.005, 0.010, 0.020, 0.035), **FAST)
     hung = []
+    # A pre-stressed mount reading 3000 unloaded: 35 g adds ~780 counts and crosses 3500.
+    wheel = SimulatedWheel(brake_k_b_nm_per_count=7.6e-6, brake_drag_nm=0.002,
+                           torque_zero_count=3000.0)
 
-    def prompt_for(wheel):
-        def prompt(m):
-            hung.append(m)
-            wheel.apply_static_load(calibration.torque_from_mass(m, cfg))
-        return prompt
+    def prompt(m):
+        hung.append(m)
+        wheel.apply_static_load(calibration.torque_from_mass(m, cfg))
 
-    wheel = _wheel()
     store = CsvStore(tmp_path)
-    with wheel:
-        # ~31 mN*m of pre-stress at the simulator's scale: the ceiling drops to ~33 g
-        cal = run_torque_calibration(cfg, wheel, store, prompt_for(wheel), show_plot=False,
-                                     zero_raw=2948.0)
-    assert 0.035 not in hung
-    assert cal.r2 > 0.999 and (store.dir / "torque_calibration.json").exists()
+    with wheel, pytest.raises(SystemExit, match="Torque calibration stopped"):
+        run_torque_calibration(cfg, wheel, store, prompt, show_plot=False, zero_raw=3000.0)
+    assert hung[-1] == 0.035                       # it stopped on the mass that crossed
+    assert wheel._setpoint == 0                    # and released the brake
+    assert (store.dir / "torque_calibration_points.csv").exists()
+    assert not (store.dir / "torque_calibration.json").exists()
 
 
 def test_the_interlock_aborts_the_sweep_and_resets_the_latch():
@@ -130,17 +130,6 @@ def test_the_interlock_aborts_the_sweep_and_resets_the_latch():
     assert board.cleared
 
 
-def test_guard_is_centred_on_the_true_zero_not_r0():
-    """Pre-stress counts with its sign: the band does not move with the fitted r0."""
-    cfg = Config()
-    a = _brake_guard(cfg, {"k_nm_per_count": -4.33e-5, "offset_count": 2367.5})
-    b = _brake_guard(cfg, {"k_nm_per_count": -4.33e-5, "offset_count": 2000.0})
-    assert a == b
-    half = cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs / 4.33e-5
-    assert a == pytest.approx((2048 - half, 2048 + half))
-    assert _brake_guard(cfg, None) is None
-
-
 def test_an_invalid_torque_calibration_is_not_used(tmp_path, capsys):
     (tmp_path / "torque_calibration.json").write_text(json.dumps(
         {"k_nm_per_count": -3.06e-5, "offset_count": 2558.3, "valid": False,
@@ -150,19 +139,6 @@ def test_an_invalid_torque_calibration_is_not_used(tmp_path, capsys):
     (tmp_path / "torque_calibration.json").write_text(json.dumps(
         {"k_nm_per_count": -4.33e-5, "offset_count": 2367.5, "valid": True, "failures": []}))
     assert _load_torque_cal(tmp_path)["k_nm_per_count"] == -4.33e-5
-
-
-def test_a_near_miss_calibration_arms_the_guard_but_measures_nothing(tmp_path):
-    """The 2nd 2026-12-01 run: R2 0.996, failed on 1.9% nonlinearity. Good enough for a +/-70%
-    band, not for converting counts; a floor-landed R2 0.31 fit is good for neither."""
-    cfg = Config()
-    near = {"k_nm_per_count": -4.30e-5, "offset_count": 2384.2, "valid": False, "r2": 0.99589,
-            "failures": ["nonlinearity 1.88% FS > 1.0%"]}
-    (tmp_path / "torque_calibration.json").write_text(json.dumps(near))
-    assert _load_torque_cal(tmp_path) is None
-    assert _load_torque_cal(tmp_path, cfg, for_guard=True)["r2"] == pytest.approx(0.99589)
-    (tmp_path / "torque_calibration.json").write_text(json.dumps({**near, "r2": 0.30683}))
-    assert _load_torque_cal(tmp_path, cfg, for_guard=True) is None
 
 
 def test_nonlinearity_failure_names_the_load_that_is_off():

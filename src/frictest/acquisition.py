@@ -155,8 +155,11 @@ class StaticReading:
 
 def record_static(sensor: WheelSensor, cfg: Config,
                   settle_s: float | None = None,
-                  average_s: float | None = None) -> StaticReading:
+                  average_s: float | None = None,
+                  guard: tuple[float, float] | None = None) -> StaticReading:
     """Average the torque reading with the wheel held, after letting it settle.
+
+    Every reading, settling included, is checked against `guard` (raises AcquisitionError).
 
     Also checks the encoder did not move: a static calibration point is only valid while the
     brake holds the load without slipping (finding F4 in docs/calibration.md). Motion is
@@ -171,14 +174,19 @@ def record_static(sensor: WheelSensor, cfg: Config,
     reader = _PacedReader(sensor, cfg.sample_period_s)
 
     _recording(f"hands off the wheel and the string for {settle + average:.1f} s.")
-    first = reader.read()
+    def read():
+        s = reader.read()
+        check_guard(s.torque_raw, guard)
+        return s
+
+    first = read()
     t0 = first.t
-    while reader.read().t - t0 < settle:
+    while read().t - t0 < settle:
         pass
 
-    samples = [reader.read()]
+    samples = [read()]
     while samples[-1].t - samples[0].t < average:
-        samples.append(reader.read())
+        samples.append(read())
     _done("point taken.")
 
     torque = np.array([s.torque_raw for s in samples], dtype=float)

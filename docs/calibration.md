@@ -51,7 +51,7 @@ than reuse them.** Where they appear below they illustrate the method; the code 
 | Sensor scale `k` | 4.3–4.75 × 10⁻⁵ N·m/count (the spread is one suspect mass, A10). Derived numbers below use 4.73 | sensor and amplifier | `calibrate-torque` |
 | Mount pre-stress | +311 to +326 counts ≈ 15 mN·m, outside the assembly band (F2) | each assembly; changes on re-seating | `check` |
 | Brake hold at setpoint 20000 | ≈ 38 mN·m (F4) | each brake unit | `calibrate-brake` |
-| Setpoint for 100 % rated current | ≈ 32 900, inferred by matching the measured curve to the datasheet's (F5) | driver board and firmware | `calibrate-brake` |
+| Setpoint for 100 % rated current | ≈ 41,500 from the driver board's design (16 V/A sense loop, full-scale ≈ 0.20 A), confirmed by its current read-back (§7) | driver board | coil current with a meter |
 | Wheel friction, brake off | 1.60–1.64 mN·m, two runs | each wheel and bearing | `characterize` |
 
 ---
@@ -101,10 +101,10 @@ converts to N·m, and the overload guard (§7) cannot arm.
 reads ≈ 2359–2374, so ≈ 15 mN·m is bolted in, against an acceptance band of 2000–2096. Pre-stress
 spends sensor budget before the brake applies any, and makes the two rotation directions unequal:
 one way braking opposes it, the other way it adds.
-*Accounted for, on any rig:* `r₀` is always fitted. The overload guard is centred on the true zero
-(2048), so pre-stress counts with its sign; the mass limit is derated by each rig's measured zero;
-and `check` fails a zero more than `torque_zero_max_deviation_raw` (500 counts) from 2048. The
-safety margins in §7 are worked out for that limit. *Remedy on the test rig:* re-seat the mount.
+*Accounted for, on any rig:* `r₀` is always fitted. The overload guard `torque_safe_interval` is in
+absolute counts, so pre-stress counts with its sign, and calibrations refuse a zero more than
+`torque_zero_max_deviation_raw` (500 counts) from 2048. The safety margins in §7 are worked out for
+that limit. *Remedy on the test rig:* re-seat the mount.
 
 ---
 
@@ -266,8 +266,8 @@ reading (R² 0.31).
 deflection check against the earlier points catches a mass resting on the floor (a still wheel the
 encoder can't flag), and offers a retake. A slip ends the climb, since heavier masses would only
 slip harder. The hold is now 24000, which extrapolates to ≈ 54–57 mN·m on the test rig and should
-hold 50 g with ~40 % margin. *Not yet run.* On a rig with more pre-stress the derated mass limit
-(§7) ends the climb below 50 g by itself.
+hold 50 g with ~40 % margin. *Not yet run.* A mass that takes the reading outside
+`torque_safe_interval` stops the run (§7).
 
 ### Acceptance
 
@@ -312,11 +312,13 @@ input current", but its own lower curve is convex at low current (1 oz-in at 20 
 The straightest part is unreachable: the sensor's safety limit (7 oz-in) is hit at ≈ 67 % of rated
 current. One line through the whole response is wrong by roughly 100 % in gain.
 
-The test rig's sweep (setpoints 0–20000) follows that lower curve, within the precision of reading
-the graph by eye, if setpoint **≈ 32 900 corresponds to 100 % rated current** (12 V coil). So the
-convexity is the part's real law, not an artefact. The scale is an inference from one board, but
-it points to a general hazard: the register's 65535 would be ≈ 2× rated current, so **nothing in
-the hardware stops the brake at rated torque** (§7).
+The test rig's sweep (setpoints 0–20000) has the lower curve's convex shape, so the convexity is
+the part's real law, not an artefact. It is **stronger than the curve, though**. The driver board
+puts 100 % rated current at setpoint ≈ 41,500 (§7), so the sweep's top is only ≈ 48 % of rated,
+where the datasheet gives ≈ 27 mN·m; the sensor measured ≈ 38.5 mN·m. The curve's shape only lines
+up if 100 % is placed at ≈ 32,900. Either this unit gives ≈ 40 % more torque per amp than the
+typical curve, or the sensor's `k` reads high. Unresolved. Either way, take the brake's torque from
+its calibration, never from the datasheet's current axis.
 *Accounted for:* the calibration returns a **curve**, the lowest-degree polynomial (1 → 2 → 3) that
 fits within tolerance. `torque_at()` evaluates it and `setpoint_for_torque()` inverts it. A single
 gain `k_b` is still reported with the window it is valid over (the longest contiguous straight run;
@@ -464,49 +466,82 @@ risk. A run whose blocks turned different ways fails (A5).
 | Brake rated torque (B1, 100 % current) | 16 oz-in = **0.113 N·m** |
 | Ratio | **brake = 1.6 × sensor rated** |
 
-> **The brake can destroy the torque sensor.** The margin is negative: at rated current the brake
-> exceeds the sensor's safe overload, and the register can command ≈ 2× rated current (F5). No
-> setpoint is safe by arithmetic alone, so the guard is on the *measured* torque.
+> **The brake sets a capacity, not a torque.** It transmits only what something else applies to the
+> wheel, up to that capacity, so the torque through the sensor is
+> `min(applied torque, brake capacity)`. An energised brake on a stationary, untouched wheel loads
+> the sensor with nothing but the mount's pre-stress. Applied torque comes from a hanging mass, a
+> hand, or the spinning wheel's own inertia decelerating against the brake, which is exactly what
+> the brake sweeps do. A hand needs only ≈ 1.4 N at the rim for 113 mN·m.
+>
+> **The brake can therefore destroy the sensor whenever the wheel is driven.** The capacity at rated
+> current exceeds the sensor's safe overload, and so does the capacity at the setpoint clamp (table
+> below). The guard is therefore on the *measured* torque.
 
 **A14 — The sensor is never overloaded.** **Confirmed on the test rig in one direction:** its peak
 total torque was ~32–35 % of rated. The guard is two-sided, which covers the other.
 
 ### Mitigations
 
-- **Firmware interlock.** `EnableTorqueLimit` (register 40) clears the setpoint when the sensor hits
-  maximum, and `TorqueLimitState` must then be cleared before the brake responds. Every sweep checks
-  it after each point, and on a trip resets it and aborts rather than record unbraked coast-downs
-  under braked setpoints.
-- **Live guard.** Every sweep aborts once the reading leaves ±`brake_safety_fraction_fs` (70 %) of
-  FS around the **true zero**, in either direction, so the pre-stress counts with its sign (F2).
-- **Calibration gating.** A failed torque calibration never converts counts. It arms the guard only
-  above `torque_guard_min_r2` (0.99), since a ±70 % band needs `k` only to a few percent.
-- **Clamp and release.** Setpoint writes are clamped to `brake_max_setpoint_raw`, and the setpoint
-  returns to 0 on exit, including on exception.
+- **Firmware interlock.** `EnableTorqueLimit` (register 40) clears the setpoint when the board's
+  low-pass-filtered raw torque leaves **100–3995 counts** (≈ ±130 % of rated), checked every 1 ms
+  (`RAW_TORQUE_SENSOR_MIN/MAX` in the driver's `firmware/inc/config.h`). `TorqueLimitState` must
+  then be cleared before the brake responds. Every sweep and `check` read it, and on a trip reset it
+  and abort rather than record unbraked coast-downs under braked setpoints.
+- **Live guard.** `check`, every sweep, every static point and `compare-wheels` release the brake
+  and stop once the reading leaves `torque_safe_interval` (**500–3500 counts**). That is ≈ 104 %
+  of rated below 2048 and ≈ 97 % above it at `k` = 4.73 × 10⁻⁵ (94 % / 88 % at 4.3 × 10⁻⁵). It is
+  in absolute counts, so it needs no torque calibration to be armed and counts pre-stress with its
+  sign (F2).
+- **Clamp, ramp and release.** Setpoint writes are clamped to `brake_max_setpoint_raw`, and
+  increases are ramped over `brake_ramp_s`. The setpoint returns to 0 at once on exit, including on
+  exception.
 
 ### Setting the setpoint ceiling
 
-`brake_max_setpoint_raw` (**24000**) clamps every write in software; the register accepts 65535.
-24000 was a placeholder with headroom above the sweep's top (20000), with no derivation recorded.
-It is one constant for every rig, so it has to be safe for the worst rig `check` lets through: a
-zero 500 counts from 2048 (≈ 24 mN·m of pre-stress). The table uses the test rig's brake curve and
-`k` = 4.73; above 20000 the quadratic fit and the datasheet curve bracket the range.
+`brake_max_setpoint_raw` clamps every write in software. It protects the **brake**, not the sensor:
+`brake_safe_current_fraction` (**60 %**) of `brake_rated_setpoint_raw`, the setpoint at the B1's
+rated 0.13 A, which gives **24,900**.
+
+**Where 41,500 comes from (the driver board).** The
+[treadmill-driver](https://github.com/AllenNeuralDynamics/harp.device.treadmill-driver) (HW 0.2.1,
+FW 0.1.3) is a linear current sink: `i = V_dac / 16` (0.08 Ω sense, INA180A4 gain 200), with an
+LTC2641 DAC spanning the full 16-bit register at ≈ 3.3 V. So 65535 ≈ 0.20 A and 0.13 A ≈
+41,300–41,700. The board's own current read-back confirms the scale: on 2026-12-01 it gave 0.0623
+counts per setpoint count, where the design predicts 0.0625. A 12 V supply limits an 87 Ω coil to
+≈ 138 mA (≈ 106 % of rated, setpoint ≈ 43,800), so the hardware saturates near rated current by
+itself. *Not confirmed:* the exact DAC/ADC reference (±1 %), and that the fitted brake is the 12 V
+B1 (the board's README names a B5ZD).
+
+**What the sensor would see.** The table is the worst case: the wheel driven hard enough to slip,
+so the sensor carries the full capacity. A stationary wheel sees none of it. It uses the test rig's
+brake curve and `k` = 4.73. Above the sweep's top (20000) it is extrapolated, bracketed by the
+quadratic fit and the datasheet curve's shape fitted to the measured points. The worst allowed rig
+is the one the zero gate lets through: a zero 500 counts from 2048 (≈ 24 mN·m of pre-stress).
 
 | Setpoint | Total through the sensor, pre-stress **adding** | | Pre-stress **opposing** |
 | --- | --- | --- | --- |
 | | *test rig (≈ 15 mN·m)* | *worst allowed (500 counts)* | *worst allowed* |
 | 20000 (top of the sweep) | 78 % of rated | 90 % | 23 % |
-| **24000 (the clamp)** | **100–103 %** | **112–115 %** | 45–48 % |
-| Destruction (150 %) reached at | ≈ 29800–31100 | ≈ 28400–29500 | — |
+| 24000 (the hold) | 100–103 % | 112–115 % | 45–48 % |
+| **24,900 (the clamp)** | **106–109 %** | **118–121 %** | 51–54 % |
+| 31,125 (75 % of rated, the earlier clamp) | 150–163 % | 162–175 % | 95–108 % |
+| Destruction (150 %) reached at | ≈ 29,800–31,100 | ≈ 28,400–29,500 | — |
 
-**The clamp is a backstop, not the limit.** Even with no guard armed, the worst allowed pre-stress
-and the wheel turned the adverse way, 24000 stays well short of destruction. The live guard
-enforces the ±70 % policy, and it is what stops an adverse-direction sweep at 20000 on any rig. A
-clamp derived from the curve (`setpoint_for_torque`) must assume the pre-stress adds, which gives
-≈ 18500 on the test rig: below the 20000 the sweep needs, for protection the guard already gives.
+**At the clamp, a driven wheel overloads the sensor but should not destroy it.** It can push the
+sensor past rated (up to ≈ 121 %), but it stays below the 150 % safe overload, a margin of about
+5,000 setpoint counts on the extrapolated curve. It also stays below the firmware interlock
+(≈ 130 %), so that interlock would not trip. The live guard (≈ 100 % of rated, polled every
+≈ 10 ms) is what stops it, and a sharp enough shock can outrun a polled guard. No setpoint the code
+uses goes above 24000. The self-test commands the clamp only for its clamp check, on a wheel that
+must be left alone.
 
-Recheck 24000 if a different brake or driver is fitted. A brake unit stronger than the test rig's,
-or a smaller `k`, shifts every number here (at `k` = 4.3 × 10⁻⁵, ~9 % lower).
+**Ramped engagement.** Every setpoint increase is ramped over `brake_ramp_s` (2 s) rather than
+stepped, with the torque checked between steps. Any breach releases the brake at once, and releases
+are never ramped.
+
+Recheck `brake_rated_setpoint_raw` if a different brake, coil voltage or driver is fitted. A
+stronger brake unit, or a smaller `k`, shifts every number in the table (at `k` = 4.3 × 10⁻⁵,
+~9 % lower).
 
 ### Mass limits
 
@@ -521,14 +556,15 @@ or a smaller `k`, shifts every number here (at `k` = 4.3 × 10⁻⁵, ~9 % lower
 | 137 g | 0.106 N·m | **150 % — safe overload, destruction above** |
 
 **The hold setpoint does not load the sensor:** a held mass puts `m·g·R` through it whatever the
-setpoint. It matters only if the wheel is forced by hand against the hold, which is bounded by the
-brake's capacity (the 24000 row above).
+setpoint, because the brake transmits only the applied torque. It matters only if the wheel is
+forced by hand beyond the hold, which is bounded by the brake's capacity (the 24000 row above).
 
-**The mass limit is derated per rig.** The code refuses loads beyond `torque_safety_fraction_fs`
-(80 % of rated, 73 g on a centred mount) minus the rig's measured pre-stress, whichever side the
-mass hangs on, and prints the limit before the first point. A heavier mass ends the climb. On the
-test rig the limit is ≈ 54 g, so 5–50 g fits; at the 500-count worst case it is ≈ 42 g, and the
-climb stops at 35 g. The brake's hold (F4) is the other limit.
+**The masses are limited live, not in advance.** No mass ceiling is computed before the run. Every
+reading of every point, settling included, is checked against `torque_safe_interval`. A mass that
+takes it outside releases the brake and stops the calibration (points so far are saved); drop it
+and anything heavier from `cal_masses_kg`. On the test rig 50 g with pre-stress adding is ≈ 76 % of
+rated, and ≈ 88 % at the 500-count worst case, so 5–50 g stays inside. The brake's hold (F4) is the
+other limit.
 
 > The sensor is destroyed somewhere above **137 g**. 
 
@@ -581,7 +617,7 @@ differ.
 | # | Finding (was assumed otherwise) | Scope | How the procedure accounts for it | Verified |
 | --- | --- | --- | --- | --- |
 | F1 | 2048 fixes the zero, not the scale | General | `k` only from masses; no N·m before a torque calibration | Yes |
-| F2 | A mount can be pre-stressed outside the assembly band | Test rig | `r₀` fitted; guard on the true zero, two-sided; masses derated per rig; `check` limit 500 counts; safety margins worked for that limit | Yes. Remedy: re-seat |
+| F2 | A mount can be pre-stressed outside the assembly band | Test rig | `r₀` fitted; guard in absolute counts (500–3500), two-sided; zero gate 500 counts; safety margins worked for that limit | Yes. Remedy: re-seat |
 | F3 | The sensor's zero is uncertain by about the friction signal | Test rig | Friction from the encoder only; brake torques taken as differences; drag intercept unused | By design |
 | F4 | The brake's hold is finite, and a slip can pass as a point | General | Slip from settling, deflection check, retake, slip ends the climb; hold raised to 24000 | Checks in tests; **24000 hold not yet run** |
 | F5 | The brake is convex, with no single gain | General | Curve of degree ≤ 3, inverted numerically; nonlinearity a note | Yes |
