@@ -12,11 +12,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import analysis, calibration, report, selftest
-from .acquisition import (AcquisitionError, check_guard, record_brake_window, record_spindown,
-                          record_static, record_trial)
+from .acquisition import (AcquisitionError, check_guard, record_brake_window, record_coast,
+                          record_spindown, record_static, record_trial)
 from .calibration import BrakeCalPoint, TorqueCalPoint
 from .config import Config
 from .hardware import HarpTreadmill, SimulatedWheel
+from .live import LiveDisplay, ask
 from .storage import CsvStore, load_calibration
 
 _SUBCOMMANDS = ("run", "calibrate-torque", "calibrate-brake")
@@ -71,7 +72,7 @@ def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -
         (store.dir / "characterization.json").write_text(json.dumps(record, indent=2, default=str))
 
     print("\n=== Health ===")
-    mon = selftest.TorqueMonitor(sensor, cfg, live=False)
+    mon = selftest.TorqueMonitor(sensor, cfg)
     checks = [selftest.check_identity(sensor), selftest.check_brake_off(mon, cfg)]
     if sensor.has_torque:
         checks += selftest.check_torque_zero(mon, cfg)
@@ -268,6 +269,7 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
     print(f"Aborting if the reading leaves {guard[0]:.0f}-{guard[1]:.0f} counts "
           "(torque_safe_interval).")
 
+    condition_brake(cfg, sensor, on_ready=on_ready, guard=guard)
     points, t0 = [], time.perf_counter()
 
     def point(setpoint: int, ascending: bool) -> None:
@@ -275,6 +277,7 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
         time.sleep(cfg.brake_cooldown_s)
         sensor.set_brake(setpoint, on_step=_ramp_guard(sensor, guard))
         time.sleep(cfg.brake_settle_s)
+        _check_brake_drawing(sensor, cfg, setpoint)
         print(f"\nSetpoint {setpoint}: after the beep, give the wheel one push and let go.")
         report.beep()
         if on_ready:
@@ -351,6 +354,7 @@ def record_spindowns(cfg, sensor, on_ready=None, guard=None, store=None, tag="sp
         time.sleep(cfg.brake_cooldown_s)
         sensor.set_brake(setpoint, on_step=_ramp_guard(sensor, guard))
         time.sleep(cfg.brake_settle_s)
+        _check_brake_drawing(sensor, cfg, setpoint)
         for rep in range(cfg.spindown_repeats):
             print(f"\nSetpoint {setpoint} (run {rep + 1}/{cfg.spindown_repeats}): "
                   "after the beep, give the wheel one push and let go.")
@@ -468,6 +472,7 @@ def run_spindown_calibration(cfg, sensor, store, inertia_kg_m2, spins=None,
     if spins is None:
         store.save_config(cfg)
         store.save_session(_session_meta(sensor))
+        condition_brake(cfg, sensor, on_ready=on_ready, guard=guard)
         spins = record_spindowns(cfg, sensor, on_ready=on_ready, guard=guard, store=store)
 
     bad = [s for s in spins if not (s.r2 >= cfg.spindown_min_r2)]
@@ -617,14 +622,27 @@ def _parse(argv, d):
 
 
 def _open_sensor(a, cfg, *, allow_brake=False, **sim_kwargs):
+    """Open the board (or the simulator), with the live torque/speed line on every reading."""
     if a.simulate:
         sim_kwargs.setdefault("brake_ramp_s", cfg.brake_ramp_s)    # ramp like the real board
-        return SimulatedWheel(cfg.ticks_per_rev, allow_brake=allow_brake, **sim_kwargs)
+        return LiveDisplay(SimulatedWheel(cfg.ticks_per_rev, allow_brake=allow_brake,
+                                          **sim_kwargs), cfg)
     forced = {"auto": None, "on": True, "off": False}[getattr(a, "torque", "auto")]
-    return HarpTreadmill(cfg, torque=forced, allow_brake=allow_brake)
+    return LiveDisplay(HarpTreadmill(cfg, torque=forced, allow_brake=allow_brake), cfg)
 
 
 def main(argv=None):
+    """Entry point. A run stopped by a safety or rig check ends with its reason, not a traceback.
+
+    The brake has already been released by then: every backend zeroes it on exit.
+    """
+    try:
+        _main(argv)
+    except AcquisitionError as e:
+        raise SystemExit(f"\nStopped: {e}")
+
+
+def _main(argv=None):
     import sys
 
     d = Config()
@@ -639,8 +657,8 @@ def main(argv=None):
         cfg = replace(cfg, n_trials=a.trials, sample_period_s=a.period_ms / 1000)
         store = CsvStore(cfg.output_dir)
         if a.simulate:
-            sensor = SimulatedWheel(cfg.ticks_per_rev, noise_ticks=0.2,
-                                    has_torque=a.torque != "off")
+            sensor = LiveDisplay(SimulatedWheel(cfg.ticks_per_rev, noise_ticks=0.2,
+                                                has_torque=a.torque != "off"), cfg)
 
             def auto_push():
                 threading.Timer(0.5, sensor.push).start()
@@ -667,7 +685,8 @@ def main(argv=None):
 
             ok = selftest.print_checks(selftest.run_checks(
                 sensor, cfg, on_start=sim_spin if a.simulate else None,
-                confirm=(lambda _q: False) if a.simulate else selftest.ask_yes_no))
+                confirm=((lambda _q: False) if a.simulate
+                         else (lambda q: selftest.ask_yes_no(q, sensor)))))
         raise SystemExit(0 if ok else 1)
 
     if a.command == "characterize":
@@ -688,7 +707,8 @@ def main(argv=None):
         sensor = _open_sensor(a, cfg, allow_brake=True, **_sim_calibration_kwargs())
         with sensor:
             zero_raw = _gate_assembly_zero(sensor, cfg)
-            prompt = (_sim_prompt(sensor, cfg) if a.simulate else _operator_prompt)
+            prompt = (_sim_prompt(sensor, cfg) if a.simulate
+                      else _operator_prompt(sensor, cfg.torque_safe_interval))
             run_torque_calibration(cfg, sensor, store, prompt, show_plot=show_plot,
                                    zero_raw=zero_raw)
         return
@@ -704,7 +724,9 @@ def main(argv=None):
         with sensor:
             _gate_assembly_zero(sensor, cfg)
             on_ready = (lambda: threading.Timer(0.3, sensor.push).start()) if a.simulate else None
-            prompt = (lambda _m: None) if a.simulate else (lambda m: input(f"{m} "))
+            # Unguarded on purpose: the rim is changed with the wheel unplugged, so the sensor
+            # reads ~0 counts here, and the brake is off. _swap_wheel checks it is back after.
+            prompt = (lambda _m: None) if a.simulate else (lambda m: ask(sensor, f"{m} "))
             run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=on_ready,
                                  guard=cfg.torque_safe_interval)
         return
@@ -764,10 +786,14 @@ def run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=None, guard=Non
     spins = {"A": [], "B": []}
     for block in range(a.blocks):
         for wheel, j in (("A", a.inertia_a), ("B", a.inertia_b)):
-            prompt(f"\nBlock {block + 1}/{a.blocks}, wheel {wheel} "
-                   f"(J = {j:.5g} kg*m^2): mount this wheel, then press Enter...")
+            _swap_wheel(sensor, cfg, prompt,
+                        f"\nBlock {block + 1}/{a.blocks}, wheel {wheel} (J = {j:.5g} kg*m^2): "
+                        "mount this wheel. You may unplug the wheel from the board to change "
+                        "the rim. Plug it back in, then press Enter...")
             if a.simulate:
                 sensor.inertia_kg_m2 = j      # the "swap", for a dry run
+            if block == 0 and wheel == "A":
+                condition_brake(cfg, sensor, on_ready=on_ready, guard=guard)
             spins[wheel] += record_spindowns(cfg, sensor, on_ready=on_ready, guard=guard,
                                              store=store, tag=f"wheel{wheel}_b{block + 1}",
                                              block=block)
@@ -785,6 +811,90 @@ def run_wheel_comparison(cfg, sensor, store, a, prompt, on_ready=None, guard=Non
     store.save_calibration(cmp_, "wheel_comparison")
     print(f"\nData saved to {store.dir}")
     return cmp_
+
+
+def condition_brake(cfg, sensor, on_ready=None, guard=None) -> None:
+    """Take the brake through the sweep's setpoints once, up and back, before measuring.
+
+    A magnetic particle brake remembers its history (remanence): after a rest it is weaker on
+    the first rising leg than it ever is again, and some drag lingers after a high current. One
+    unrecorded pass leaves the brake in the state every later sweep starts from, so the first
+    measured leg is like all the others. Same dwell, ramp, current check and guard as a real
+    point, with one push per setpoint.
+    """
+    if not cfg.brake_conditioning:
+        return
+    up = sorted({u for u in cfg.brake_setpoints_raw if u > 0})
+    seq = up + up[-2::-1]
+    if not seq:
+        return
+    print(f"\nConditioning the brake: one push at each of {', '.join(map(str, seq))} "
+          "(not recorded), so the measured sweep starts from a settled brake.")
+    try:
+        for u in seq:
+            sensor.set_brake(0)
+            time.sleep(cfg.brake_cooldown_s)
+            sensor.set_brake(u, on_step=_ramp_guard(sensor, guard))
+            time.sleep(cfg.brake_settle_s)
+            _check_brake_drawing(sensor, cfg, u)
+            print(f"\nConditioning, setpoint {u}: after the beep, give the wheel one push and "
+                  "let go.")
+            report.beep()
+            if on_ready:
+                on_ready()
+            record_coast(sensor, cfg, guard=guard)
+            _check_interlock(sensor)
+    finally:
+        sensor.set_brake(0)
+    print("\nConditioning done; measuring now.")
+
+
+def _swap_wheel(sensor, cfg, prompt, message: str) -> None:
+    """Let the operator change the wheel, unplugged if need be, and check the rig is back.
+
+    The brake is off for the swap, and the prompt is not torque-guarded: an unplugged sensor
+    reads ~0 counts, which is not an overload. Unplugging trips the firmware interlock the same
+    way, so the latch is cleared once the sensor reads sanely again. The zero is re-checked
+    because a remount can pre-stress the sensor; until it passes, the operator is asked again.
+    """
+    sensor.set_brake(0)
+    prompt(message)
+    while sensor.has_torque:
+        try:
+            zero = selftest.gate_torque_zero(sensor, cfg)
+        except selftest.AssemblyError:
+            r = selftest._sample_torque(sensor, cfg, 0.5).mean()
+            prompt(f"\n  The torque sensor reads {r:.0f} counts, outside "
+                   f"{cfg.torque_zero_count - cfg.torque_zero_max_deviation_raw:.0f}-"
+                   f"{cfg.torque_zero_count + cfg.torque_zero_max_deviation_raw:.0f}. Is the "
+                   "wheel plugged back in? If it is, the mount is pre-stressed: re-seat it. "
+                   "Then press Enter...")
+            continue
+        print(f"  Torque sensor back: zero {zero:.0f} counts "
+              f"({zero - cfg.torque_zero_count:+.0f} from midscale).")
+        break
+    tripped = getattr(sensor, "torque_limit_tripped", None)
+    if tripped is not None and tripped():
+        sensor.clear_torque_limit()
+        print("  The board's torque interlock tripped during the swap (unplugged sensor); "
+              "cleared.")
+
+
+def _check_brake_drawing(sensor, cfg, setpoint: int) -> None:
+    """Stop if the coil draws no current: a sweep with a dead brake records only friction.
+
+    Without this, an unpowered or unplugged brake gives braked points identical to the
+    brake-off ones, and the fit silently turns that into a meaningless curve.
+    """
+    if setpoint <= 0:
+        return
+    current = float(np.mean([sensor.read_sample().brake_current_raw for _ in range(20)]))
+    expected = cfg.brake_min_current_per_setpoint * setpoint
+    if current < expected:
+        raise AcquisitionError(
+            f"Setpoint {setpoint} but the coil draws only {current:.1f} counts (at least "
+            f"{expected:.0f} expected): the brake is not being driven. Check the brake's 12 V "
+            "supply and its connector, then run `frictest check`.")
 
 
 def _run_both_methods(cfg, sensor, store, torque_cal, inertia, on_ready=None, show_plot=True,
@@ -860,10 +970,20 @@ def _sim_calibration_kwargs() -> dict:
                 torque_noise_counts=1.5, brake_k_b_nm_per_count=7.6e-6, brake_drag_nm=0.002)
 
 
-def _operator_prompt(mass_kg: float) -> None:
-    what = ("Take all masses off" if mass_kg == 0
-            else f"Hang {mass_kg * 1000:.0f} g on the string")
-    input(f"\n  {what}, let it stop swinging, then press Enter...")
+def _operator_prompt(sensor, guard):
+    """Ask for the next mass, with the torque live and guarded while it is being hung.
+
+    The brake is holding the wheel meanwhile, so a mass that is too heavy loads the sensor right
+    here; a reading outside `guard` raises AcquisitionError, and the run releases the brake.
+    """
+    def on_sample(s):
+        check_guard(s.torque_raw, guard)
+
+    def prompt(mass_kg: float) -> None:
+        what = ("Take all masses off" if mass_kg == 0
+                else f"Hang {mass_kg * 1000:.0f} g on the string")
+        ask(sensor, f"\n  {what}, let it stop swinging, then press Enter...", on_sample)
+    return prompt
 
 
 def _sim_prompt(sensor, cfg):

@@ -36,17 +36,15 @@ class TorqueBreach(RuntimeError):
 
 
 class TorqueMonitor:
-    """Every self-test reading goes through here: it shows the torque live and cuts the brake.
+    """Every self-test reading goes through here, and it cuts the brake on an overload.
 
     On a reading outside cfg.torque_safe_interval it releases the brake straight away, then
     raises TorqueBreach so the test stops. With no torque sensor it only passes samples through.
+    The live readout is the CLI's (live.LiveDisplay), not this class's.
     """
 
-    def __init__(self, sensor, cfg: Config, live: bool = True):
+    def __init__(self, sensor, cfg: Config):
         self.sensor, self.cfg, self.band = sensor, cfg, cfg.torque_safe_interval
-        self.live = live and sensor.has_torque
-        self._last_print = 0.0
-        self._on_line = False
 
     def read(self):
         s = self.sensor.read_sample()
@@ -54,16 +52,11 @@ class TorqueMonitor:
         if r is None:
             return s
         lo, hi = self.band
-        if self.live and s.t - self._last_print >= 0.1:
-            print(f"\r  Torque {r:5d} counts ({r - self.cfg.torque_zero_count:+6.0f} from zero; "
-                  f"safe {lo:.0f}-{hi:.0f})   ", end="", flush=True)
-            self._last_print, self._on_line = s.t, True
         if not lo <= r <= hi:
             try:
                 self.sensor.set_brake(0)
             except Exception:
                 pass               # an interlock latch refuses the write, but it cut the brake too
-            self.newline()
             raise TorqueBreach(f"torque reading {r} counts left the safe band {lo:.0f}-{hi:.0f}; "
                                "the brake was released and the test stopped")
         return s
@@ -74,12 +67,6 @@ class TorqueMonitor:
         while time.perf_counter() - t0 < seconds:
             self.read()
             time.sleep(self.cfg.sample_period_s)
-
-    def newline(self) -> None:
-        """End the live line so the next print starts cleanly."""
-        if self._on_line:
-            print(flush=True)
-            self._on_line = False
 
 
 def gate_torque_zero(sensor, cfg: Config, seconds: float = 2.0) -> float | None:
@@ -120,8 +107,10 @@ def _mean_current(mon: TorqueMonitor) -> float:
     return float(np.mean([mon.read().brake_current_raw for _ in range(20)]))
 
 
-def ask_yes_no(question: str) -> bool:
-    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+def ask_yes_no(question: str, sensor=None) -> bool:
+    """With the CLI's live sensor, the torque line keeps updating while the operator answers."""
+    from .live import ask
+    return ask(sensor, f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
 def check_torque_presence(sensor, confirm=ask_yes_no) -> Check:
@@ -153,7 +142,6 @@ def check_torque_zero(mon: TorqueMonitor, cfg: Config) -> list[Check]:
     """
     print("\n  Torque zero: leave the wheel alone.", flush=True)
     v = _sample_torque(mon.sensor, cfg, 2.0, read=mon.read)
-    mon.newline()
     mean, std = float(v.mean()), float(v.std())
     lo, hi = cfg.torque_zero_abs
     if lo <= mean <= hi:
@@ -204,7 +192,6 @@ def check_encoder(mon: TorqueMonitor, cfg: Config, on_start=None) -> Check:
         seen_rev |= d < 0
         prev = cur
         time.sleep(cfg.sample_period_s)
-    mon.newline()
     print("  Done, you can let go.")
     moved = abs(int(tick_delta(start, prev)))
     if seen_fwd and seen_rev:
@@ -310,8 +297,7 @@ def check_brake_clamp(mon: TorqueMonitor, cfg: Config) -> Check:
                  f"10x over-range gave {high:.0f}, ceiling gives {at_ceiling:.0f}")
 
 
-def run_checks(sensor, cfg: Config, on_start=None, confirm=ask_yes_no,
-               live: bool = True) -> list[Check]:
+def run_checks(sensor, cfg: Config, on_start=None, confirm=ask_yes_no) -> list[Check]:
     """Run every check, stopping early on a sensor that is fitted but unseen, or an overload."""
     checks = [check_identity(sensor)]
     if getattr(sensor, "interlock_was_latched", False):
@@ -323,7 +309,7 @@ def run_checks(sensor, cfg: Config, on_start=None, confirm=ask_yes_no,
     if presence.status == FAIL:
         return checks
 
-    mon = TorqueMonitor(sensor, cfg, live=live)
+    mon = TorqueMonitor(sensor, cfg)
     if sensor.has_torque:
         lo, hi = mon.band
         print(f"\n  Releasing the brake if the torque leaves {lo:.0f}-{hi:.0f} counts.", flush=True)
@@ -344,8 +330,6 @@ def run_checks(sensor, cfg: Config, on_start=None, confirm=ask_yes_no,
             checks.append(check_brake_clamp(mon, cfg))
     except TorqueBreach as e:
         checks.append(Check("Torque safety", FAIL, str(e)))
-    finally:
-        mon.newline()
     return checks
 
 

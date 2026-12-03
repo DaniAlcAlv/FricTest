@@ -92,35 +92,59 @@ _COASTING = "let it coast; don't touch the wheel until it stops."
 
 
 def _wait_for_push(sensor: _PacedReader, cfg: Config) -> Sample:
+    """Wait as long as it takes for a push, reminding the operator now and then.
+
+    No timeout: aborting a long sweep because the operator stepped away throws away every point
+    taken so far, and a still wheel is safe with the brake on. Ctrl+C stops the run.
+    """
     prev = sensor.read()
-    t0 = prev.t
+    remind_at = prev.t + cfg.push_reminder_s
     while True:
         cur = sensor.read()
         speed = abs(tick_delta(prev.encoder, cur.encoder)) / cfg.ticks_per_rev / max(cur.t - prev.t, 1e-9)
         if speed >= cfg.start_threshold_rev_s:
             return cur
-        if cur.t - t0 > cfg.push_timeout_s:
-            raise AcquisitionError("Timed out waiting for the wheel to be pushed.")
+        if cur.t >= remind_at:
+            print("\a  Still waiting: give the wheel one push and let go (Ctrl+C to stop).",
+                  flush=True)
+            remind_at = cur.t + cfg.push_reminder_s
         prev = cur
+
+
+def _coast_to_stop(reader: _PacedReader, cfg: Config, first: Sample,
+                   guard: tuple[float, float] | None) -> tuple[list[Sample], int]:
+    """Record from the push until the wheel stops, guarded. Returns (samples, stop index)."""
+    samples = [first]
+    _recording(_COASTING)
+    while True:
+        s = reader.read()
+        check_guard(s.torque_raw, guard)
+        samples.append(s)
+        if s.t - samples[0].t > cfg.max_trial_s:
+            raise AcquisitionError("Wheel did not stop within max_trial_s.")
+        stop = _stop_index(samples, cfg)
+        if stop is not None:
+            _done("the wheel has stopped.")
+            return samples, stop
+
+
+def record_coast(sensor: WheelSensor, cfg: Config,
+                 guard: tuple[float, float] | None = None) -> None:
+    """One push and coast to a stop, guarded but not recorded: brake conditioning."""
+    reader = _PacedReader(sensor, cfg.sample_period_s)
+    _coast_to_stop(reader, cfg, _wait_for_push(reader, cfg), guard)
 
 
 def record_trial(sensor: WheelSensor, cfg: Config, index: int) -> Trial:
     reader = _PacedReader(sensor, cfg.sample_period_s)
     samples = [_wait_for_push(reader, cfg)]
     _recording(_COASTING)
-    last_print = 0.0
     stop = None
     while stop is None:
-        elapsed = samples[-1].t - samples[0].t
-        if elapsed > cfg.max_trial_s:
+        if samples[-1].t - samples[0].t > cfg.max_trial_s:
             raise AcquisitionError("Wheel did not stop within max_trial_s.")
-        if elapsed - last_print >= 0.5:
-            last_print = elapsed
-            rev = tick_delta(samples[0].encoder, samples[-1].encoder) / cfg.ticks_per_rev
-            print(f"\r  {elapsed:5.1f} s  {rev:7.2f} rev", end="", flush=True)
         samples.append(reader.read())
         stop = _stop_index(samples, cfg)
-    print()
 
     # Keep recording until post_stop_s of rest after the stop (part is already in the stop window).
     while samples[-1].t - samples[stop].t < cfg.post_stop_s:
@@ -227,18 +251,7 @@ def record_brake_window(sensor: WheelSensor, cfg: Config,
     if not sensor.has_torque:
         raise AcquisitionError("Brake calibration needs the torque sensor.")
     reader = _PacedReader(sensor, cfg.sample_period_s)
-    samples = [_wait_for_push(reader, cfg)]
-    _recording(_COASTING)
-
-    while True:
-        s = reader.read()
-        check_guard(s.torque_raw, guard)
-        samples.append(s)
-        if s.t - samples[0].t > cfg.max_trial_s:
-            raise AcquisitionError("Wheel did not stop within max_trial_s.")
-        if _stop_index(samples, cfg) is not None:
-            break
-    _done("the wheel has stopped.")
+    samples, _ = _coast_to_stop(reader, cfg, _wait_for_push(reader, cfg), guard)
 
     t = np.array([s.t for s in samples])
     enc = np.array([s.encoder for s in samples], dtype=np.uint32)
@@ -307,18 +320,7 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
     a curved decay rather than being averaged into a single number.
     """
     reader = _PacedReader(sensor, cfg.sample_period_s)
-    samples = [_wait_for_push(reader, cfg)]
-    _recording(_COASTING)
-    while True:
-        s = reader.read()
-        check_guard(s.torque_raw, guard)
-        samples.append(s)
-        if s.t - samples[0].t > cfg.max_trial_s:
-            raise AcquisitionError("Wheel did not stop within max_trial_s.")
-        stop = _stop_index(samples, cfg)
-        if stop is not None:
-            break
-    _done("the wheel has stopped.")
+    samples, stop = _coast_to_stop(reader, cfg, _wait_for_push(reader, cfg), guard)
 
     t = np.array([s.t for s in samples])
     enc = np.array([s.encoder for s in samples], dtype=np.uint32)

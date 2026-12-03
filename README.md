@@ -247,6 +247,11 @@ Wheel A comes from the config block (`wheel_inertia_kg_m2`, `wheel_mass_kg`), ov
 with `--inertia-b`; if you set it to `None`, the flag is required. Its mass, radius and label stay
 on the command line.
 
+At each swap prompt the brake is off and you may unplug the wheel from the board to change the
+rim. After Enter, the run checks that the sensor reads a sane zero again before going on. The
+first mount is followed by five unrecorded conditioning pushes, which settle the brake's
+remanence. Result on the test rig: docs/calibration.md §6.
+
 **`--inertia-b` cannot be derived from a weight.** `J` depends on how the mass is distributed,
 not how much there is (§3), so it has to come from CAD or a direct measurement. `--mass-b-g` and
 `--label-b` are optional and take no part in the arithmetic: they are recorded so the saved
@@ -361,5 +366,6 @@ implementing `Store`; add metrics in `analysis.py` only.
       and that the fitted brake is the 12 V B1
 - [x] Report friction in N·m: `frictest characterize` (from the CAD `J`)
 - [ ] Set `characterize_friction_range_mnm` from a few good wheels of each type
-- [ ] Run `compare-wheels` against a second wheel to validate the CAD inertia to ~1%. Every
-      physical number here scales with `J`, and `J` is currently CAD-only
+- [x] Run `compare-wheels` against a second wheel: on 2026-12-02 J_B/J_A came out 1.1255 against
+      CAD 1.1468 (−1.9 %, within the 3 % limit), so the two CAD models agree to ~2 %
+      (docs/calibration.md §6). The absolute `J` still rests on CAD and the mass anchor (~10 %)

@@ -136,7 +136,7 @@ def test_a_reading_outside_the_band_stops_before_any_brake_write():
 
 def test_the_monitor_uses_the_configured_safe_interval():
     cfg = replace(CFG, torque_safe_interval=(1000.0, 3000.0))
-    mon = selftest.TorqueMonitor(SimulatedWheel(torque_zero_count=3100.0), cfg, live=False)
+    mon = selftest.TorqueMonitor(SimulatedWheel(torque_zero_count=3100.0), cfg)
     assert mon.band == (1000.0, 3000.0)
     with pytest.raises(selftest.TorqueBreach):
         mon.read()

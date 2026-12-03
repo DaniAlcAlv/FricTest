@@ -18,8 +18,10 @@ class Config:
     start_threshold_rev_s: float = 1   # speed that counts as "wheel was pushed"
     stop_hold_s: float = 0.5             # wheel counts as stopped if it moved
     stop_max_ticks: int = 3              #   at most this many ticks over this window
-    post_stop_s: float = 2.0             # keep recording this long at rest after the stop (rest torque)
-    push_timeout_s: float = 30.0
+    post_stop_s: float = 1.0             # keep recording this long at rest after the stop (rest torque)
+    # Waiting for a push never gives up (the brake is safe on a still wheel); it only reminds the
+    # operator, with a beep, every this many seconds. Ctrl+C stops the run.
+    push_reminder_s: float = 30.0
     max_trial_s: float = 60.0
     # Analysis
     fit_min_rev_s: float = 0.1           # ignore the noisy low-speed tail when fitting
@@ -58,9 +60,12 @@ class Config:
     # Hard gate applied at the START of a calibration: bolting the mount up leaves real static
     # torque on the sensor. Beyond this from torque_zero_count the rig must be reassembled.
     torque_zero_max_deviation_raw: float = 500.0
-    check_brake_setpoints_raw: tuple[int, ...] = (0, 2000, 4000, 6000)   # gentle self-test sweep
+    check_brake_setpoints_raw: tuple[int, ...] = (0, 4000, 8000)   # gentle self-test sweep
     check_spin_s: float = 5.0            # how long to watch a hand-spun wheel
     check_countdown_s: float = 3.0       # time to get a hand on the wheel before recording starts
+    # One self-overwriting line showing the live torque and wheel speed under every command
+    # (live.py). False turns it off; prompts are then plain input().
+    live_display: bool = True
     torque_safe_overload_fs: float = 1.5     # datasheet "Safe Overload: 150% of R.O." -- destruction above
     # The heaviest mass is set by what the brake can HOLD at cal_hold_setpoint_raw, not by the
     # sensor (docs/calibration.md section 7, "Mass limits"). 50 g covers the whole brake sweep.
@@ -107,10 +112,19 @@ class Config:
     brake_safe_current_fraction: float = 0.60
     # Every increase of the setpoint is ramped over this time, never stepped (hardware/base.py,
     # ramp_brake). Releases are immediate. 0 disables the ramp.
-    brake_ramp_s: float = 2.0
+    brake_ramp_s: float = 0.5
     brake_ramp_step_s: float = 0.02      # one setpoint write per step: ~100 writes per ramp
-    brake_settle_s: float = 0.3          # dwell after changing the setpoint (datasheet response: 8 ms)
+    # A driven brake must draw at least this many current counts per setpoint count, or the sweep
+    # stops. The board gives ~0.0623 (measured 2026-12-01); a third of that leaves wide margin.
+    brake_min_current_per_setpoint: float = 0.02
+    brake_settle_s: float = 0.3         # dwell after changing the setpoint (datasheet response: 8 ms)
     brake_cooldown_s: float = 1.0        # zero-current dwell between points (demagnetise, cool)
+    # Before any brake sweep, take the brake once through the same setpoints, up and back, with one
+    # unrecorded push each. Remanence makes the brake depend on its history: on 2026-12-02 the
+    # first rising leg after a rest read 35% under the falling one at 8000, and the brake-off
+    # decay rose 29% across the first sweep, then held. Conditioning puts every measured leg on the
+    # same history. False skips it.
+    brake_conditioning: bool = True
     brake_min_speed_rev_s: float = 0.3   # only average torque above this speed (running, not breakaway)
     brake_speed_residual_tol: float = 0.1    # torque swing vs speed, as a fraction of FS
     # The B1 datasheet publishes SEPARATE rising and falling torque-vs-current curves, so remanence
@@ -172,7 +186,7 @@ class Config:
     # Swapping in a wheel of known, different J and repeating the brake-difference measurement
     # tests J_b/J_a against CAD. It gives no absolute scale -- the sensor is not involved -- but
     # it is the only check that puts a number on "is the CAD model right about this wheel?".
-    wheel_compare_setpoints_raw: tuple[int, ...] = (0, 8000, 12000, 16000)
+    wheel_compare_setpoints_raw: tuple[int, ...] = (8000, 12000, 16000)
     wheel_compare_tol_pct: float = 3.0   # simulation: ~1.1% resolvable at 10 repeats per point
     # Cross-check between the two methods (fit of sensor torque against measured deceleration).
     compare_min_shape_r2: float = 0.99   # scale-free: do both methods see the same curve?

@@ -351,6 +351,13 @@ The procedure drops to zero and dwells before every point, so every measurement 
 curve. *Test:* with both legs approaching from zero, the up/down gap measures whether the dwell
 resets the particles; thermal drift shows instead as a trend with elapsed time. **Confirmed:**
 0.64 % FS against an 8 % limit.
+**Contradicted on 2026-12-02** (`compare-wheels`, wheel A, first sweep after a rest, 1 s dwell): the
+rising leg read 35 % under the falling one at 8000 and 13 % at 12000, and the brake-off decay rose
+29 % across the sweep, mostly straight after the 16000 point, then held. A 1 s dwell does not reset
+the brake from a rested state. *Mitigation:* every brake sweep now starts with an unrecorded
+conditioning pass through the same setpoints, up and back (`brake_conditioning`), so every
+measured leg follows the same history. *Test:* the brake-off decays of a conditioned sweep should
+not climb.
 
 ### Acceptance
 
@@ -454,6 +461,42 @@ Blocks run A, B, A, B rather than grouped. Equal brake torque across blocks is t
 load-bearing assumption, and the brake failed its own repeatability on 2026-11-30, so grouped blocks
 would let brake drift pose as an inertia difference. `--blocks` trades wheel swaps against that
 risk. A run whose blocks turned different ways fails (A5).
+
+**Procedure details.** The first mount of wheel A is followed by one unrecorded conditioning pass
+through the setpoints (A13, F9), so the first measured block starts from the same brake history
+as every later one. For each swap the brake is released and the torque guard is off, because the
+rim is changed with the wheel unplugged and an unplugged sensor reads ~0 counts. After the swap the
+zero is re-checked against the assembly window, with a new prompt until it passes, and the firmware
+interlock that the unplugged sensor tripped is cleared. Every braked point checks that the coil
+draws current (F10).
+
+### Result on the test rig (2026-12-02, `data/20261202_173833`)
+
+Wheel A is the config wheel (1412.65 lb·mm²) and wheel B is CAD 1620 lb·mm². The run used the
+default setpoints 8000, 12000 and 16000, 2 blocks and 2 repeats, with conditioning on.
+
+| | J_B / J_A | vs CAD 1.1468 |
+| --- | --- | --- |
+| **Both blocks (the result)** | **1.1255 ± 0.0225** (SD over 3 setpoints) | **−1.9 %, valid** (limit 3 %) |
+| Block 1 alone | 1.118 (1.148, 1.126, 1.079) | −2.5 % |
+| Block 2 alone | 1.134 (1.082, 1.177, 1.143) | −1.1 % |
+| Per setpoint, both blocks | 1.114, 1.151, 1.111 | |
+| Cross-check: brake-off decay ratio, A / B | 1.13 | −1.5 % |
+
+- **What it says.** The two CAD models agree with the rig's dynamics to within about 2 %. The
+  shortfall is about one standard error (≈ 1.3 % from 6 pairs), so it is not evidence against CAD.
+  This is a ratio: it cannot catch an error common to both models, such as a wrong material
+  density.
+- **Scatter is per pair, not per setpoint.** One A/B pair scatters by about ±4 %, and no setpoint
+  stays high or low in both blocks: 8000 gives 1.148, then 1.082. To tighten the ratio, add repeats
+  or blocks rather than setpoints.
+- **Conditioning worked.** The brake-off decay drifted only +2 to +4.5 % per block (+29 % on the
+  unconditioned first sweep). Up and down legs agree within 3.4 % (35 % before).
+- **The cross-check is independent of the brake.** With the same bearing and leftover brake drag
+  on both rims, the brake-off decays alone give J_B/J_A = 0.322 / 0.285 = 1.13.
+- **Many coast-downs are slightly curved.** Twenty of the 72 fall below R² 0.98, most of them
+  brake-off runs at 0.95–0.98. The worst are a 16000 run at 0.91 and two 12000 runs on wheel B at
+  0.91–0.94. They are kept, because the ratio barely depends on them.
 
 ---
 
@@ -585,7 +628,8 @@ assembly document:
 
 ## 8. Status: what holds, what was found, and which procedures are valid
 
-All evidence comes from **one rig**: two batteries on 2026-12-01 and one sweep on 2026-11-30. A
+All evidence comes from **one rig**: two batteries on 2026-12-01, one sweep on 2026-11-30 and the
+`compare-wheels` runs on 2026-12-02. A
 status of "confirmed" means confirmed there. Of the routine's checks, `characterize` repeats A2 on
 every wheel; the others would need repeating on a second rig before being called general.
 
@@ -595,7 +639,7 @@ every wheel; the others would need repeating on a second rig before being called
 | --- | --- | --- | --- | --- |
 | A1 | Every retarding torque crosses the sensor | sensor-based friction | **Open** | Sensor's share 55–122 % depending on its zero (F3) |
 | A2 | Friction is constant (Coulomb) | `characterize` | **Confirmed** | R² 0.988–0.998; slope within 5 % across launch speeds |
-| A3 | The CAD inertia is right | `characterize`, spin-down | **Confirmed to ~10 %** | Mass-anchored 0.99× and 1.06× CAD |
+| A3 | The CAD inertia is right | `characterize`, spin-down | **Confirmed to ~10 %** absolute; **to ~2 %** relative between two wheels | Mass-anchored 0.99× and 1.06× CAD; `compare-wheels` J_B/J_A 1.1255 vs CAD 1.1468 (−1.9 %) |
 | A4 | The mouse adds no meaningful friction | `characterize` | **Open** (argued) | 21–25 g, head-fixed; not measured |
 | A5 | Rotation direction doesn't matter | everything | **Open** | Every push so far went one way |
 | A6 | The sensor is linear | `calibrate-torque` | **Confirmed** within mass tolerance | Nonlinearity 1.88 % FS (limit 2.02 %) |
@@ -605,7 +649,7 @@ every wheel; the others would need repeating on a second rig before being called
 | A10 | Each nominal mass is the load hung | `calibrate-torque` | **Open** beyond ±5 % | "35 g" acts like 36.7–39.5 g |
 | A11 | Running torque, not breakaway, is measured | brake, both methods | By procedure | Always measured while slipping |
 | A12 | Brake torque is speed-independent | brake, both methods | **Confirmed** | Flat within each coast-down; ≤ 0.3 W |
-| A13 | Remanence is avoided by approaching from zero | brake, both methods | **Confirmed** | Up/down 0.64 % FS (limit 8 %) |
+| A13 | Remanence is avoided by approaching from zero | brake, both methods | **Contradicted** for a rested brake | Up/down 0.64 % FS on 12-01; 35 % at 8000 on the first 12-02 sweep. Conditioning pass added |
 | A14 | The sensor is never overloaded | everything that drives the brake | **Confirmed** (one direction) | Peak ~32–35 % of rated; guard two-sided |
 
 ### Findings, and how each is handled
@@ -622,8 +666,10 @@ differ.
 | F4 | The brake's hold is finite, and a slip can pass as a point | General | Slip from settling, deflection check, retake, slip ends the climb; hold raised to 24000 | Checks in tests; **24000 hold not yet run** |
 | F5 | The brake is convex, with no single gain | General | Curve of degree ≤ 3, inverted numerically; nonlinearity a note | Yes |
 | F6 | The push contaminated braked coast-downs | General | Fit from the speed peak; raw traces saved | **Simulation only** |
-| F7 | The brake-off baseline can drift | Test rig, once | Interleaved baselines fitted against time; per block in `compare-wheels`; rejected above 10 % | In use since 2026-12-01 |
+| F7 | The brake-off baseline can drift | Test rig, once | Interleaved baselines fitted against time; per block in `compare-wheels`; rejected above 10 % | In use since 2026-12-01. Mostly brake remanence (F9): +2 to +4.5 % per block once conditioned |
 | F8 | Push strength moved the fit band | General | Closed 0.5–2 rev/s band; speed test removes the brake-off tilt | Yes |
+| F9 | A rested brake reads low on its first rising leg, and leaves drag after high current | General (B1 remanence) | One unrecorded conditioning pass up and back before every brake sweep (`brake_conditioning`) | Yes: up/down 35 % → ≤ 3.4 %, baseline climb 29 % → ≤ 4.5 % (2026-12-02) |
+| F10 | The board can accept setpoints while the brake draws no current | Test rig, once (brake unpowered) | Each braked point checks the coil current (`brake_min_current_per_setpoint`); `check` fails "Brake responds" | Yes: 2.4 counts at 8000 on 2026-12-02 |
 
 ### Which procedures are valid on the test rig
 
@@ -634,14 +680,14 @@ differ.
 | `calibrate-brake` (static) | A11–A13, F5, a valid `k` | **Method valid; the saved 2026-12-01 result is not.** It was converted with run 1's failed torque calibration (`k` = 3.06 × 10⁻⁵, R² 0.31) before the code refused invalid calibrations, so its torques are 35 % low. Its raw counts are sound: refit them, or re-run |
 | `calibrate-brake --method spindown` | A3, A11–A13, F6–F8 | **Not yet valid.** The 2026-12-01 result failed its curve fit because of F6. Re-run with the fix. `--check-brake` needs this calibration |
 | `--method both` | both of the above | **Not yet valid.** It failed shape `R²` (0.989 < 0.99). Its implied `J` of 0.98× CAD is an accident: static torques 35 % low from the wrong `k`, spin-down torques ~35 % low at high setpoints from F6 |
-| `compare-wheels` | A3, A5, F7 | **Untested** on the rig |
+| `compare-wheels` | A3, A5, F7, F9 | **Valid.** On 2026-12-02 it gave J_B/J_A within 1.9 % of CAD (2 blocks, conditioned). Each pair scatters by ±4 %, so use more repeats for a tighter ratio |
 | Overload guard | F1, F2, a near-valid `k` | **Valid**, two-sided |
 
 ### What to run next
 
 1. `calibrate-torque` at the new 24000 hold, 5–50 g, masses on the usual side: confirms F4's fix.
-2. `calibrate-brake --method both`: confirms F6's fix, replaces the bad static result, and makes
-   `--check-brake` usable.
+2. `calibrate-brake --method both`, now conditioned (F9): confirms F6's fix, replaces the bad
+   static result, and makes `--check-brake` usable.
 3. Five `run` trials pushed one way and five the other: tests A5 and resolves A1.
 4. Weigh the calibration loads as hung: closes A10 and tightens `k` below ±5 %.
 5. If A1 still shows a shortfall, free every cable on the live side and repeat step 3.

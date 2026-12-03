@@ -174,3 +174,85 @@ def test_the_second_2026_12_01_calibration_is_accepted():
     # ...and tightening the tolerance (weighed masses) would fail the same data
     tight = calibration.fit_torque_calibration(pts, Config(cal_mass_tolerance_frac=0.03))
     assert not tight.valid
+
+
+# ----------------------------------------------------------------- compare-wheels: the swap
+
+
+def test_a_wheel_swap_waits_for_the_unplugged_sensor_to_come_back(capsys):
+    """The rim is changed with the wheel unplugged: ~0 counts must not abort the run."""
+    from frictest.cli import _swap_wheel
+    wheel = SimulatedWheel(torque_noise_counts=1.5, torque_zero_count=1.0)   # unplugged
+    prompts = []
+
+    def prompt(msg):
+        prompts.append(msg)
+        if len(prompts) == 2:                  # the second Enter: plugged back in
+            wheel.torque_zero_count = 2048.0
+
+    tripped = iter([True])
+    wheel.torque_limit_tripped = lambda: next(tripped, False)
+    cleared = []
+    wheel.clear_torque_limit = lambda: cleared.append(1)
+    with wheel:
+        wheel.set_brake(8000)
+        _swap_wheel(wheel, Config(), prompt, "mount wheel B")
+    assert len(prompts) == 2 and "plugged back in" in prompts[1]
+    assert wheel._setpoint == 0                # brake off for the swap
+    assert cleared == [1]                      # the latch the unplugged sensor caused is cleared
+    assert "Torque sensor back" in capsys.readouterr().out
+
+
+def test_a_brake_that_draws_no_current_stops_the_sweep():
+    """2026-12-02: setpoint 8000 drew 2.4 counts, the same as brake-off, and nothing noticed."""
+    from frictest.acquisition import AcquisitionError
+    from frictest.cli import _check_brake_drawing
+    dead = SimulatedWheel(brake_current_per_setpoint=0.0003)    # ~2.4 counts at 8000
+    with dead:
+        dead.set_brake(8000)
+        with pytest.raises(AcquisitionError, match="not being driven"):
+            _check_brake_drawing(dead, Config(), 8000)
+    live = SimulatedWheel()
+    with live:
+        live.set_brake(8000)
+        _check_brake_drawing(live, Config(), 8000)
+        _check_brake_drawing(live, Config(), 0)
+
+
+# ------------------------------------------------- brake conditioning and the patient push wait
+
+
+def test_waiting_for_a_push_reminds_instead_of_giving_up(capsys):
+    import threading
+    from frictest.acquisition import _PacedReader, _wait_for_push
+    cfg = Config(push_reminder_s=0.1, sample_period_s=0.002)
+    wheel = SimulatedWheel(coulomb=0.5, viscous=0.0)
+    threading.Timer(0.35, wheel.push, args=(2.0,)).start()       # a slow operator
+    _wait_for_push(_PacedReader(wheel, cfg.sample_period_s), cfg)
+    assert "Still waiting" in capsys.readouterr().out
+
+
+def test_conditioning_runs_the_sweep_up_and_back_and_ends_released():
+    import threading
+    from frictest.cli import condition_brake
+    cfg = Config(brake_setpoints_raw=(0, 4000, 8000), brake_cooldown_s=0.0, brake_settle_s=0.0,
+                 stop_hold_s=0.2, sample_period_s=0.002)
+    wheel = SimulatedWheel(brake_k_b_nm_per_count=7.6e-6, brake_drag_nm=0.002)
+    targets = []
+    set_brake = wheel.set_brake
+
+    def record(u, on_step=None):
+        targets.append(u)
+        set_brake(u, on_step)
+    wheel.set_brake = record
+    with wheel:
+        condition_brake(cfg, wheel, on_ready=lambda: threading.Timer(0.05, wheel.push).start())
+    assert [u for u in targets if u] == [4000, 8000, 4000]
+    assert wheel._setpoint == 0
+
+
+def test_conditioning_can_be_turned_off():
+    from frictest.cli import condition_brake
+    wheel = SimulatedWheel()
+    wheel.set_brake = lambda *a, **k: pytest.fail("the brake was driven")
+    condition_brake(Config(brake_conditioning=False), wheel)
