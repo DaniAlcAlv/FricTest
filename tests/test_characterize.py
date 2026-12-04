@@ -1,4 +1,5 @@
-"""The routine per-wheel check: friction in N*m and a verdict that fails only on what matters."""
+"""The routine per-wheel check: pushes brake-off and braked, torque from encoder and sensor."""
+import json
 import math
 import threading
 from types import SimpleNamespace
@@ -6,171 +7,202 @@ from types import SimpleNamespace
 import matplotlib
 import pytest
 
-from frictest.analysis import characterize
+from frictest.analysis import PushRecord, characterize
+from frictest.cli import characterize_order
 from frictest.config import Config
-from frictest.models import TrialResult
 
 matplotlib.use("Agg")
 
 J = 1412.65 * 4.5359237e-7      # the CAD wheel
+K = Config().torque_k_nominal_nm_per_count
 
 
-def _res(slopes, r2=0.995, directions=None):
-    directions = directions or [1] * len(slopes)
-    return [TrialResult(i + 1, -s, r2 if not isinstance(r2, list) else r2[i], 1.5, 3.0,
-                        math.nan, math.nan, math.nan, math.nan, 2.6, 1.2, d)
-            for i, (s, d) in enumerate(zip(slopes, directions))]
+def test_nominal_k_from_the_datasheet():
+    # 0.0706155 N*m / (1.36 mV/V * 256 * 4096 counts)
+    assert K == pytest.approx(4.952e-5, rel=1e-3)
+    # the test rig's certificate (1.4252 mV/V) at the same gain gives its encoder-verified 4.73e-5
+    rig = Config(torque_rated_output_mv_per_v=1.4252).torque_k_nominal_nm_per_count
+    assert rig == pytest.approx(4.725e-5, rel=1e-3)
 
 
-def test_the_2026_12_01_run_passes_at_1p64_mNm():
-    slopes = [0.3914, 0.4119, 0.4057, 0.4110, 0.4207]          # the 2nd battery's run
-    ch = characterize(_res(slopes), J, Config())
+def test_order_spreads_the_brake_off_pushes():
+    assert characterize_order(4, (6000, 12000), 3) == \
+        [0, 0, 6000, 6000, 6000, 0, 12000, 12000, 12000, 0]
+    assert characterize_order(4, (), 3) == [0, 0, 0, 0]
+    assert characterize_order(1, (6000,), 2) == [0, 6000, 6000]
+
+
+def _rec(setpoint, slope, t, r2=0.995, rest=2340.0, delta=None, direction=1):
+    coast = rest - (delta if delta is not None else abs(slope) * J * 2 * math.pi / K)
+    return PushRecord(setpoint, t, -slope, r2, 1.0, 0.0624 * setpoint, direction, rest, coast)
+
+
+def _sequence(off=(0.40, 0.41, 0.40, 0.41), braked=((6000, 1.6), (12000, 4.1)), share=0.7):
+    """Records in characterize_order's order; the sensor sees `share` of the friction."""
+    recs, t, off = [], 0.0, list(off)
+    for s in off[:2]:
+        recs.append(_rec(0, s, t, delta=share * s * J * 2 * math.pi / K)); t += 10
+    for (u, a), s in zip(braked, off[2:]):
+        for _ in range(3):
+            # brake torque crosses the sensor in full, friction only by `share`
+            d = (share * s + a) * J * 2 * math.pi / K
+            recs.append(_rec(u, s + a, t, delta=d)); t += 10
+        recs.append(_rec(0, s, t, delta=share * s * J * 2 * math.pi / K)); t += 10
+    return recs
+
+
+def test_torques_by_both_routes():
+    ch = characterize(_sequence(), J, K, Config())
     assert ch.valid, ch.failures
-    assert ch.friction_mean_nm * 1e3 == pytest.approx(1.643, abs=0.002)
-    assert ch.friction_cv_pct == pytest.approx(2.6, abs=0.1)
-    # its 5.7% drift is reported, not failed: with 5 trials that is mostly noise
-    assert any("rose" in n for n in ch.notes)
+    assert ch.friction_mean_nm == pytest.approx(J * 2 * math.pi * 0.405, rel=1e-3)
+    off, u6, u12 = ch.levels
+    assert off.sensor_over_encoder == pytest.approx(0.7, rel=1e-3)    # A1: part of the friction
+    assert u6.encoder_brake_mean_nm == pytest.approx(J * 2 * math.pi * 1.6, rel=0.01)
+    assert u12.encoder_brake_mean_nm == pytest.approx(J * 2 * math.pi * 4.1, rel=0.01)
+    assert u6.sensor_over_encoder == pytest.approx(1.0, abs=0.01)     # brake crosses in full
+    assert u12.sensor_over_encoder == pytest.approx(1.0, abs=0.01)
+
+
+def test_the_sensor_zero_is_each_pushs_own_rest_reading():
+    recs = _sequence()
+    shifted = [PushRecord(**{**r.__dict__, "torque_rest_raw": r.torque_rest_raw + 30 * i,
+                             "torque_coast_raw": r.torque_coast_raw + 30 * i})
+               for i, r in enumerate(recs)]
+    a, b = characterize(recs, J, K, Config()), characterize(shifted, J, K, Config())
+    assert [p.sensor_nm for p in a.pushes] == pytest.approx([p.sensor_nm for p in b.pushes])
+
+
+def test_without_a_sensor_the_encoder_still_gives_everything():
+    recs = [PushRecord(**{**r.__dict__, "torque_rest_raw": math.nan,
+                          "torque_coast_raw": math.nan}) for r in _sequence()]
+    ch = characterize(recs, J, K, Config())
+    assert ch.valid and any("no torque sensor" in n for n in ch.notes)
+    assert all(math.isnan(lv.sensor_mean_nm) for lv in ch.levels)
 
 
 def test_a_curved_decay_fails():
-    ch = characterize(_res([0.40] * 5, r2=[0.995, 0.995, 0.95, 0.995, 0.995]), J, Config())
-    assert not ch.valid and any("[3]" in f for f in ch.failures)
+    recs = _sequence()
+    recs[3] = PushRecord(**{**recs[3].__dict__, "r2": 0.95})
+    ch = characterize(recs, J, K, Config())
+    assert not ch.valid and any("[4]" in f for f in ch.failures)
 
 
-def test_inconsistent_trials_fail():
-    ch = characterize(_res([0.40, 0.44, 0.36, 0.42, 0.38]), J, Config())
-    assert not ch.valid and any("CV" in f for f in ch.failures)
+def test_inconsistent_brake_off_pushes_fail():
+    ch = characterize(_sequence(off=(0.40, 0.46, 0.36, 0.42)), J, K, Config())
+    assert not ch.valid and any("brake-off pushes disagree" in f for f in ch.failures)
 
 
-def test_too_few_trials_fail():
-    assert not characterize(_res([0.40, 0.41]), J, Config()).valid
+def test_a_brake_that_does_not_repeat_fails():
+    recs = _sequence()
+    recs[2] = PushRecord(**{**recs[2].__dict__, "slope_rev_s2": -(0.41 + 1.6 * 1.4)})
+    ch = characterize(recs, J, K, Config())
+    assert not ch.valid and any("setpoint 6000" in f and "--condition" in f for f in ch.failures)
+
+
+def test_too_few_brake_off_pushes_fail():
+    recs = [r for r in _sequence() if r.setpoint_raw][:3] + [_rec(0, 0.4, 100), _rec(0, 0.4, 110)]
+    assert not characterize(recs, J, K, Config()).valid
 
 
 def test_the_expected_band_catches_a_dragging_wheel():
     band = (1.4e-3, 1.9e-3)
-    assert characterize(_res([0.40] * 5), J, Config(), expected_range_nm=band).valid
-    dragging = characterize(_res([0.60] * 5), J, Config(), expected_range_nm=band)
+    assert characterize(_sequence(), J, K, Config(), expected_range_nm=band).valid
+    dragging = characterize(_sequence(off=(0.60,) * 4), J, K, Config(), expected_range_nm=band)
     assert not dragging.valid and any("outside the expected" in f for f in dragging.failures)
-    # without a band it still passes, but says what it has not checked
-    assert any("no expected friction band" in n
-               for n in characterize(_res([0.60] * 5), J, Config()).notes)
+    assert any("no expected friction band" in n for n in characterize(_sequence(), J, K,
+                                                                       Config()).notes)
 
 
 def test_mixed_directions_are_noted_not_failed():
-    ch = characterize(_res([0.40] * 5, directions=[1, 1, -1, 1, 1]), J, Config())
+    recs = _sequence()
+    recs[1] = PushRecord(**{**recs[1].__dict__, "direction": -1})
+    ch = characterize(recs, J, K, Config())
     assert ch.valid and any("both ways" in n for n in ch.notes)
 
 
+# --------------------------------------------------------------------- through the recording path
+
 K_B = 7.6e-6              # simulated brake: N*m per coil-current count
-DRAG = 0.002              # its residual drag at zero current, which the wheel feels as friction
-FRICTION = J * 2 * math.pi * 2.0 + DRAG
-SIM_CAL = {"valid": True, "curve_coeffs": [K_B, 0.0],
-           "current_per_setpoint": 0.25, "current_offset_raw": 0.0}
+COULOMB = 2.0             # rev/s^2
 
 
-def _characterize(tmp_path, check_brake=False, saved_cal=None):
-    import json
-
+def _run(tmp_path, setpoints=(6000, 12000), condition=False, brake_off=4):
     from frictest import cli
     from frictest.hardware import SimulatedWheel
     from frictest.storage import CsvStore
 
-    if saved_cal is not None:
-        (tmp_path / "brake_spindown_calibration.json").write_text(json.dumps(saved_cal))
-    cfg = Config(stop_hold_s=0.3, post_stop_s=0.3, brake_cooldown_s=0.1, brake_settle_s=0.05,
-                 output_dir=str(tmp_path))
-    wheel = SimulatedWheel(coulomb=2.0, viscous=0.0, push_speed=2.0, inertia_kg_m2=J,
-                           torque_noise_counts=1.0, brake_k_b_nm_per_count=K_B,
-                           brake_drag_nm=DRAG)
-    a = SimpleNamespace(trials=3, inertia=J, label="w", expect_mnm=None, check_brake=check_brake)
+    cfg = Config(stop_hold_s=0.3, post_stop_s=0.3, brake_cooldown_s=0.05, brake_settle_s=0.05,
+                 characterize_rest_s=0.1, output_dir=str(tmp_path))
+    wheel = SimulatedWheel(coulomb=COULOMB, viscous=0.0, push_speed=2.5, inertia_kg_m2=J,
+                           torque_noise_counts=1.0, torque_k_nm_per_count=K,
+                           brake_k_b_nm_per_count=K_B, allow_brake=bool(setpoints))
+    a = SimpleNamespace(brake_off_pushes=brake_off, setpoints=list(setpoints), repeats=2,
+                        condition=condition, inertia=J, label="wheel 7", expect_mnm=None)
     store = CsvStore(tmp_path)
+    pushes = []
+
+    def push():
+        pushes.append(1)
+        threading.Timer(0.2, wheel.push).start()
     with wheel:
-        ok = cli.run_characterization(cfg, wheel, store, a, show_plot=False,
-                                      on_ready=lambda: threading.Timer(0.2, wheel.push).start())
-    return ok, json.loads((store.dir / "characterization.json").read_text())
+        ok = cli.run_characterization(cfg, wheel, store, a, show_plot=False, on_ready=push)
+    return ok, json.loads((store.dir / "characterization.json").read_text()), store, len(pushes)
 
 
-def test_check_brake_passes_a_brake_that_matches_its_calibration(tmp_path):
-    ok, out = _characterize(tmp_path, check_brake=True, saved_cal=SIM_CAL)
-    assert ok, out.get("brake_check")
-    chk = out["brake_check"]
-    assert list(chk["setpoints"]) == [8000, 16000]
-    assert all(abs(d) < 5 for d in chk["deviation_pct"])
+def test_end_to_end_brake_off_and_braked(tmp_path):
+    ok, out, store, n = _run(tmp_path)
+    assert ok, out["failures"]
+    assert n == 4 + 2 * 2                       # no conditioning by default
+    assert out["label"] == "wheel 7" and out["valid"] is True
+    assert out["friction_mean_nm"] == pytest.approx(J * 2 * math.pi * COULOMB, rel=0.1)
+    by = {lv["setpoint_raw"]: lv for lv in out["levels"]}
+    assert set(by) == {0, 6000, 12000}
+    for u in (6000, 12000):
+        assert by[u]["encoder_brake_mean_nm"] == pytest.approx(K_B * 0.25 * u, rel=0.1)
+        # the simulated sensor sees everything, at the nominal k
+        assert by[u]["sensor_over_encoder"] == pytest.approx(1.0, abs=0.1)
+    assert by[0]["sensor_over_encoder"] == pytest.approx(1.0, abs=0.1)
+    assert (store.dir / "characterization_pushes.csv").exists()
+    assert (store.dir / "characterization.png").exists()
+    assert len(list(store.dir.glob("push_*_u*.csv"))) == 8
+    assert {c["name"] for c in out["health"]} >= {"Board identity", "Brake at rest"}
 
 
-def test_check_brake_fails_without_a_calibration_and_asks_for_no_pushes(tmp_path):
-    ok, out = _characterize(tmp_path, check_brake=True, saved_cal=None)
-    assert not ok
-    assert "calibrate-brake --method spindown" in out["brake_check"]["failures"][0]
-    # the wheel's friction is still there, and passes on its own
-    assert out["friction_mean_nm"] == pytest.approx(FRICTION, rel=0.05)
-    assert out["failures"] == []
+def test_brake_off_only_never_drives_the_brake(tmp_path):
+    ok, out, _, n = _run(tmp_path, setpoints=(), brake_off=3)
+    assert ok and n == 3
+    assert [lv["setpoint_raw"] for lv in out["levels"]] == [0]
 
 
-def test_an_aborted_brake_check_keeps_the_friction_result(tmp_path, monkeypatch):
+def test_condition_adds_one_unrecorded_push_per_step(tmp_path):
+    _, out, _, n = _run(tmp_path, condition=True)
+    assert n == 3 + 4 + 2 * 2                   # 6000, 12000, 6000 conditioning first
+    assert out["n_pushes"] == 8
+
+
+def test_an_abort_keeps_the_pushes_taken(tmp_path, monkeypatch):
     from frictest import cli
     from frictest.acquisition import AcquisitionError
 
-    def boom(*_a, **_k):
-        raise AcquisitionError("Torque reading 900 left the safety limit band")
-    monkeypatch.setattr(cli, "run_brake_check", boom)
-    ok, out = _characterize(tmp_path, check_brake=True)
-    assert not ok
-    assert out["friction_mean_nm"] == pytest.approx(FRICTION, rel=0.05)
-    assert out["brake_check"] is None and "safety limit" in out["brake_error"]
+    real, calls = cli.record_spindown, []
 
-
-def _spins(k_b_true, setpoints=(0, 8000, 16000, 0, 8000, 0)):
-    from frictest.calibration import SpindownPoint
-    out = []
-    for n, u in enumerate(setpoints):
-        tau = k_b_true * 0.25 * u
-        slope = -0.4 - tau / (J * 2 * math.pi)
-        out.append(SpindownPoint(u, 0.25 * u, slope, 0.999, t_s=10.0 * n))
-    return out
-
-
-def test_check_brake_catches_a_brake_that_has_drifted():
-    from frictest.calibration import check_brake
-    weak = check_brake(_spins(K_B * 0.85), J, SIM_CAL, Config())    # 15 % below calibration
-    assert not weak.valid
-    assert all(d == pytest.approx(-15, abs=0.1) for d in weak.deviation_pct)
-    assert check_brake(_spins(K_B * 0.95), J, SIM_CAL, Config()).valid   # inside +/-10 %
-
-
-def test_check_brake_refuses_a_calibration_that_failed_its_own_checks():
-    from frictest.calibration import check_brake
-    chk = check_brake(_spins(K_B), J, {**SIM_CAL, "valid": False}, Config())
-    assert not chk.valid and "failed its own checks" in chk.failures[0]
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) == 3:
+            raise AcquisitionError("Torque reading 900 left the safety limit band")
+        return real(*a, **k)
+    monkeypatch.setattr(cli, "record_spindown", flaky)
+    with pytest.raises(AcquisitionError):
+        _run(tmp_path)
+    out = json.loads(next(tmp_path.glob("*/characterization.json")).read_text())
+    assert out["valid"] is False and "safety limit" in out["aborted"]
+    assert len(out["records"]) == 2
 
 
 def test_a_health_failure_is_recorded_not_just_printed(tmp_path, monkeypatch):
     from frictest import selftest
     monkeypatch.setattr(selftest, "check_brake_off",
                         lambda *_: selftest.Check("Brake at rest", selftest.FAIL, "driven"))
-    ok, out = _characterize(tmp_path)
-    assert not ok and out["valid"] is False
+    ok, out, _, n = _run(tmp_path)
+    assert not ok and out["valid"] is False and n == 0
     assert any("Brake at rest" in f for f in out["failures"])
-
-
-def test_end_to_end_through_the_recording_path(tmp_path):
-    import json
-
-    from frictest.cli import run_characterization
-    from frictest.hardware import SimulatedWheel
-    from frictest.storage import CsvStore
-
-    cfg = Config(stop_hold_s=0.3, post_stop_s=0.3)
-    wheel = SimulatedWheel(coulomb=2.0, viscous=0.0, push_speed=2.0, inertia_kg_m2=J,
-                           torque_noise_counts=1.0)
-    a = SimpleNamespace(trials=3, inertia=J, label="wheel 7", expect_mnm=None, check_brake=False)
-    store = CsvStore(tmp_path)
-    with wheel:
-        ok = run_characterization(cfg, wheel, store, a, show_plot=False,
-                                  on_ready=lambda: threading.Timer(0.2, wheel.push).start())
-    assert ok
-    out = json.loads((store.dir / "characterization.json").read_text())
-    assert out["label"] == "wheel 7" and out["valid"] is True
-    # tau = J * 2pi * 2.0 rev/s^2
-    assert out["friction_mean_nm"] == pytest.approx(J * 2 * math.pi * 2.0, rel=0.1)
-    assert {c["name"] for c in out["health"]} >= {"Board identity", "Brake at rest"}

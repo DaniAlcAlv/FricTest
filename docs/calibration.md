@@ -1,15 +1,15 @@
 # Calibration: theory and assumptions
 
 > **Not the routine.** Characterizing a wheel needs none of the calibrations here:
-> `frictest characterize` takes friction from the encoder and the wheel's CAD inertia, with no
-> masses (README, §2). This document is the *validation* behind that shortcut.
+> `frictest characterize` takes torque from the encoder and the wheel's CAD inertia, and from the
+> sensor with a nominal `k` (RTS-10 certificate average, §1), with no masses (README, §2). This document is the *validation* behind that shortcut.
 
 How FricTest turns encoder counts into a friction torque, raw sensor counts into newton-metres, and
 the brake setpoint into a known torque. Two kinds of statement run through it:
 
 - **Assumptions (A1–A14)** are what a procedure takes for granted. Each comes with the measurement
   that would falsify it, and a status: confirmed, open, or safe by argument.
-- **Findings (F1–F8)** are things the rig's data showed, usually by proving an earlier assumption
+- **Findings (F1–F10)** are things the rig's data showed, usually by proving an earlier assumption
   false. A finding is no longer assumed; it is a fact the procedure must account for, and each
   says how it does.
 
@@ -27,7 +27,8 @@ From the datasheets and the design: the same on every rig built from these parts
 | --- | --- | --- |
 | Torque sensor capacity (RTS-10) | **10 in-oz = 0.0706 N·m** | RTS sheet |
 | Sensor safe overload | **150 % of rated** = 0.106 N·m | RTS sheet |
-| Sensor nonlinearity / hysteresis | 0.1 % / 0.1 % of rated output | RTS sheet |
+| Sensor rated output | 1.5 mV/V nominal at 10 VDC; one certified unit 1.4252 (CW) / 1.4023 (CCW) mV/V | RTS sheet; calibration certificate (§1) |
+| Sensor nonlinearity / hysteresis | 0.1 % / 0.1 % of rated output (certified unit: ≤ 0.02 % / ≤ 0.03 % FS) | RTS sheet; certificate |
 | Sensor temp. effect on zero | 0.005 % of R.O. per °F | RTS sheet |
 | Sensor zero | ≈ 2048 counts (12-bit ADC midscale); assembly acceptance 2000–2096 | assembly doc |
 | Brake rated torque (Placid B1) | **16 oz-in = 0.113 N·m** at 100 % rated current; convex response, separate rising and falling curves | B1 sheet |
@@ -42,17 +43,18 @@ From the datasheets and the design: the same on every rig built from these parts
 
 ### Measured on the test rig
 
-One wheel assembly, two test batteries on 2026-12-01 and one sweep on 2026-11-30. These can differ
+One wheel assembly: a sweep on 2026-11-30, two test batteries on 2026-12-01, the `compare-wheels`
+runs on 2026-12-02, and a mass calibration and `calibrate-brake --method both` on 2026-12-03. These can differ
 between assemblies, or have not been checked on another, so **measure them on each rig rather
 than reuse them.** Where they appear below they illustrate the method; the code measures its own.
 
 | Quantity | Test rig | Varies with | Measured by |
 | --- | --- | --- | --- |
-| Sensor scale `k` | 4.3–4.75 × 10⁻⁵ N·m/count (the spread is one suspect mass, A10). Derived numbers below use 4.73 | sensor and amplifier | `calibrate-torque` |
-| Mount pre-stress | +311 to +326 counts ≈ 15 mN·m, outside the assembly band (F2) | each assembly; changes on re-seating | `check` |
+| Sensor scale `k` | 4.3–4.75 × 10⁻⁵ N·m/count (the spread is one suspect mass, A10). Derived numbers below use 4.73. Against the encoder and CAD J on 2026-12-02: **4.77–4.85 × 10⁻⁵** (§6). A 2026-12-02 mass calibration gave 3.69 × 10⁻⁵; it failed on hysteresis and disagrees with that cross-check by 23 %, so it is not used. A 2026-12-03 mass calibration gave 4.17 × 10⁻⁵ from curved points (A10); the same day's static/spin-down comparison puts it at 4.73 × 10⁻⁵, and the sensor certificate with a gain of 256 gives 4.725 × 10⁻⁵ (§1), so it is not used either | sensor and amplifier | `calibrate-torque`; cross-checked by `compare-wheels` traces, `calibrate-brake --method both` and the certificate |
+| Mount pre-stress | +311 to +326 counts ≈ 15 mN·m, outside the assembly band (F2). After re-seating on 2026-12-02: +16 to +50 counts | each assembly; changes on re-seating | `check` |
 | Brake hold at setpoint 20000 | ≈ 38 mN·m (F4) | each brake unit | `calibrate-brake` |
-| Setpoint for 100 % rated current | ≈ 32 900, inferred by matching the measured curve to the datasheet's (F5) | driver board and firmware | `calibrate-brake` |
-| Wheel friction, brake off | 1.60–1.64 mN·m, two runs | each wheel and bearing | `characterize` |
+| Setpoint for 100 % rated current | ≈ 41,500 from the driver board's design (16 V/A sense loop, full-scale ≈ 0.20 A), confirmed by its current read-back (§7) | driver board | coil current with a meter |
+| Wheel friction, brake off | 1.60–1.64 mN·m (12-01, two runs), 1.30 (12-02), 1.88 (12-03): it varies by day | each wheel and bearing | `characterize` |
 
 ---
 
@@ -78,7 +80,9 @@ wheel  →  brake shaft  →  brake rotor
 
 **A1 — Every retarding torque on the wheel crosses the sensor.** The shaft runs in the 35 mm
 roller bearing on the sensor's *live* side, so the sensor should see brake drag plus bearing
-friction. **Open:** the data can't yet tell (§2, F3).
+friction. **Contradicted for friction:** the sensor sees 64–70 % of it, a constant ≈ 0.5 mN·m
+missing (2026-12-02 and 12-03, §6, §5). It holds for brake torque, which crosses in full. The
+cause is open (§8).
 
 **A static load reaches the sensor only if the wheel is held.** The brake must be energised to hold
 the weight, so that its torque crosses the sensor. The setpoint only supplies capacity: in
@@ -94,17 +98,52 @@ never been calibrated (A5).
 **F1 — 2048 fixes the zero, not the scale.** *General.* Counts-per-N·m is set by the amplifier
 gain, which no document records, so `torque_full_scale_nm / 2048` is **not** a scale factor. On the
 test rig it was 27 % wrong.
-*Accounted for:* `k` comes only from `calibrate-torque` (§3). Until one exists, no raw reading
-converts to N·m, and the overload guard (§7) cannot arm.
+*Accounted for:* a measured `k` comes only from `calibrate-torque` (§3). `characterize` uses the
+nominal `k` below (±5 % per sensor). The overload guard (§7) is in counts, so it needs no `k`.
+
+**What the sensor's calibration certificate says about `k`.** The certificate in
+`docs/datasheets/` (serial 460265, 2024-08-21; *not confirmed to be the test rig's unit*) gives the
+bridge output at 10 in·oz = 0.07062 N·m:
+
+| Direction | Output at 10 in·oz | S, per N·m | Nonlinearity / hysteresis |
+| --- | --- | --- | --- |
+| Clockwise | 1.4252 mV/V | 20.18 mV/V | 0.01 / −0.03 % FS |
+| Counter-clockwise | −1.4023 mV/V | 19.86 mV/V | −0.02 / 0.01 % FS |
+
+The counts follow from the board's analog chain:
+
+```
+k = V_ref / (4096 · S · V_exc · G)        [N·m/count]
+```
+
+Here V_exc is the bridge excitation, G the amplifier gain and V_ref the ADC reference. No document
+records them (F1), so the certificate can't give `k` by itself. It can test the measured one:
+- **The chain implies a round gain.** k = 4.73 × 10⁻⁵ with the clockwise S needs
+  G · V_exc / V_ref = **255.8**, almost exactly 256. That is the kind of gain a designer picks:
+  256 with a ratiometric reference (V_ref = V_exc), or 128 with twice the reference.
+- **Taking it as 256 gives k = 4.725 × 10⁻⁵ clockwise and 4.80 × 10⁻⁵ counter-clockwise.** That
+  matches the encoder routes: 4.77–4.85 × 10⁻⁵ against CAD J on 2026-12-02 (§6), and 4.73 × 10⁻⁵
+  from the static/spin-down comparison on 2026-12-03. The latter's implied J was 0.89 × CAD with the
+  day's mass calibration (4.17 × 10⁻⁵) and becomes 1.004 × CAD at 4.73 × 10⁻⁵.
+- **The two directions differ by 1.6 %.** If this is the rig's unit, `k` differs by that much
+  between the two torque signs (A5).
+- **The sensor is far more linear than the mass calibrations.** The certificate's nonlinearity is
+  0.01–0.02 % FS. The 2026-12-03 mass run bent by about 30 % in local slope, so that bend comes
+  from the loads, not the sensor (A6, A10).
+
+*Limits:* the datasheet's nominal output is 1.5 mV/V, and this unit is 5–6.5 % below it, so
+another RTS-10 can differ by about 5 %. With the rig's own certificate (match the serial on the
+label) and the board's gain, excitation and reference from its schematic or firmware, this would
+give `k` with no masses at all.
 
 **F2 — A mount can be pre-stressed well outside the assembly band.** *Test rig.* At rest its sensor
 reads ≈ 2359–2374, so ≈ 15 mN·m is bolted in, against an acceptance band of 2000–2096. Pre-stress
 spends sensor budget before the brake applies any, and makes the two rotation directions unequal:
 one way braking opposes it, the other way it adds.
-*Accounted for, on any rig:* `r₀` is always fitted. The overload guard is centred on the true zero
-(2048), so pre-stress counts with its sign; the mass limit is derated by each rig's measured zero;
-and `check` fails a zero more than `torque_zero_max_deviation_raw` (500 counts) from 2048. The
-safety margins in §7 are worked out for that limit. *Remedy on the test rig:* re-seat the mount.
+*Accounted for, on any rig:* `r₀` is always fitted. The overload guard `torque_safe_interval` is in
+absolute counts, so pre-stress counts with its sign, and calibrations refuse a zero more than
+`torque_zero_max_deviation_raw` (500 counts) from 2048. The safety margins in §7 are worked out for
+that limit. *Remedy on the test rig:* re-seat the mount.
 
 ---
 
@@ -114,16 +153,29 @@ safety margins in §7 are worked out for that limit. *Remedy on the test rig:* r
 τ_friction = J · 2π · |slope|        [N·m]        slope in rev/s²
 ```
 
-`characterize` fits each coast-down from its **velocity peak** to the stop, above `fit_min_rev_s`,
-so the hand's push is never in the fit (unlike the spin-down calibration before F6). Five trials,
-the encoder alone, no masses and no torque sensor.
+`characterize` takes a series of pushes: 4 brake-off and 3 at each of setpoints 6000 and 12000,
+in the order `0 0 | 6000 ×3 | 0 | 12000 ×3 | 0`, so brake-off runs span the sequence (F7).
+Conditioning (F9) is optional, with `--condition`.
+- **Fit band:** every coast-down is fitted over the same band as the spin-down calibration
+  (`spindown_speed_window_rev_s`, 0.5–2 rev/s), from the speed peak on, so the push is never in
+  the fit (F6, F8).
+- **Encoder:** each push gives `J · 2π · |slope|`, the total retarding torque. A braked push is
+  also given brake-only, minus the brake-off value fitted at that push's time.
+- **Sensor:** each push also gives `k_nominal · |coasting − rest|`.
+  - The zero is the still-wheel reading in the same brake state, taken just before the beep,
+    which avoids F3's zero problem push by push.
+  - `k_nominal` = 4.95 × 10⁻⁵: 10 in·oz at 1.36 mV/V (the average of RTS-10 certificates; the
+    datasheet's nominal is 1.5), a gain chain of
+    256, 4096 counts (§1). It is good to about ±5 % per sensor.
 
 | Verdict | Threshold | Why |
 | --- | --- | --- |
-| Every decay straight | R² ≥ `characterize_min_r2` (0.98) | A curved decay means friction is not constant, or the wheel was touched (A2) |
-| Trials agree | CV ≤ `characterize_max_cv_pct` (5 %) | A good wheel shows ~3 %; more means intermittent rubbing or inconsistent pushes |
+| Every decay straight | R² ≥ `characterize_min_r2` (0.98) | A curved decay means the torque is not constant, or the wheel was touched (A2) |
+| Brake-off pushes agree | at least 3, CV ≤ `characterize_max_cv_pct` (5 %) | A good wheel shows ~3 %; more means intermittent rubbing or inconsistent pushes |
+| Brake-only torques agree, per setpoint | CV ≤ `characterize_brake_max_cv_pct` (10 %) | The brake repeats to ~3 % at 8000–12000 and ~8 % at 4000 (2026-12-03) |
 | Like the others of its type | within `--expect-mnm`, if set | Without a band, PASS says the measurement is sound, not that the wheel is normal |
-| Drift across the run | > 5 % is a **note** | With five trials it is mostly noise; drift that repeats means the bearing is settling or warming |
+| Sensor ÷ encoder | reported, never failed | Brake-off it is the friction share the sensor sees (A1: 64–70 % at `k` 4.73 × 10⁻⁵, so about 67–73 % at the nominal `k`); braked it should be near 1 within the nominal `k`'s ±5 % |
+| Drift across the run | > 5 % is a **note** | With few pushes it is mostly noise; drift that repeats means the bearing is settling or warming, or brake drag (F9) |
 | Mixed push directions | a **note** | See A5 |
 
 ### What the routine rests on
@@ -131,11 +183,12 @@ the encoder alone, no masses and no torque sensor.
 **A2 — Friction is constant (Coulomb), so a coast-down is a straight line.** **Confirmed:** decays
 straight at R² 0.988–0.998, and the slope changes under 5 % across launch speeds within a run
 (0.8 % over 1.2× in run 1, 4.3 % over 1.4× in run 2), with no consistent sign. That is one wheel;
-`characterize` re-checks straightness on every trial of every wheel.
+`characterize` re-checks straightness on every push of every wheel.
 
 **A3 — The CAD inertia is right.** `J` sets the scale, so friction is only as right as `J`.
-**Confirmed to ~10 %:** the mass-anchored `J` was 0.99× and 1.06× CAD at brake setpoints 4000 and
-8000 (§5; 9 % lower at the low end of `k`). A falling-mass measurement of `J` is **rejected**: the
+**Confirmed to a few %:** the mass-anchored `J` was 0.99× and 1.06× CAD at brake setpoints 4000
+and 8000 on 2026-12-01 (9 % lower at the low end of `k`), and `--method both` gave 1.004× CAD at
+`k` 4.73 × 10⁻⁵ on 2026-12-03 (§5). A falling-mass measurement of `J` is **rejected**: the
 string snatching taut at the end of the drop shock-loads the sensor. `compare-wheels` (§6) is the
 optional finer test.
 
@@ -191,6 +244,17 @@ The 5 g static points read as 4.3–5.1 g, inside the mass tolerance, so they su
 after-stop readings straddle the true zero and their mean finds it, while a bypass or a dead band
 would leave a shortfall both ways. If one survives, free every cable on the live side and repeat.
 
+**Evidence from 2026-12-02: the sensor misses a constant ≈ 0.5 mN·m.** In the `compare-wheels`
+traces (§6, "Sensor against encoder"), the encoder gives 1.30 mN·m of brake-off friction on both
+wheels and the sensor reads 0.83 mN·m (17.4 counts), a **64 %** share. Brake torques of 5–20
+mN·m lie on one line with it. Regressing all 72 coast-downs leaves an intercept of +0.52 mN·m:
+torque the encoder sees and the sensor does not, the same at every setpoint.
+- **Stiction looks unlikely here.** The zero was the brake-off after-stop reading
+  (2079–2083 counts per block), and it matched the session's first zero, 2082, which was taken
+  before any spin.
+- **That leaves a parallel load path or a dead band.** Both give a constant shortfall, and this
+  data cannot tell them apart. The A5 test is still the way to decide.
+
 ---
 
 ## 3. Torque sensor calibration (`calibrate-torque`)
@@ -222,7 +286,7 @@ thickness, a cross-check rather than a substitute.
 ### Procedure
 
 1. Energise the brake at `cal_hold_setpoint_raw` (24000) and record a zero.
-2. For each mass ascending (5, 10, 20, 35, 50 g): hang it, wait `cal_settle_s`, average
+2. For each mass ascending (default 10, 20, 35 g; add 5 and 50 g with `--masses-g`): hang it, wait `cal_settle_s`, average
    `cal_average_s`, and **verify the encoder did not move**.
 3. Repeat descending, recording a zero at the turnaround and at the end.
 
@@ -232,11 +296,13 @@ thickness, a cross-check rather than a substitute.
 material stays elastic, so any nonlinearity is amplifier or ADC. *Test:* the largest single
 residual of a least-squares fit; curvature shows as a systematic sign pattern rather than scatter.
 **Confirmed within mass tolerance:** 1.88 % FS against a 2.02 % limit (5–35 g run). Smaller bends
-cannot be told apart from mass error.
+cannot be told apart from mass error. The sensor's certificate puts the bridge at ≤ 0.02 % FS
+(§1), and the sensor tracks the encoder linearly over the brake's range (R² 0.998), so any bend a
+mass run shows is the loads, not the sensor.
 
 **A7 — `r₀` is stable within a session.** Bridges drift with temperature, but there is little heat
 and little sensitivity. The 12 V coil takes 1.5 W at rated current, so even a hold at rated current
-is small, and on the test rig setpoint 20000 is about 61 % of rated (F5), ≈ 0.5 W; a held mass doesn't slip, so there is no slip heat. At
+is small, and on the test rig setpoint 20000 is about 48 % of rated (F5), ≈ 0.35 W; a held mass doesn't slip, so there is no slip heat. At
 0.005 % of rated output per °F, a 10 °F rise moves the zero 0.75 count. *Test:* the three zeros.
 **Confirmed on the test rig:** they spread 5.7 counts (run 2) and 9.4 (run 1), inside the
 acceptance floor. That is not heat: heat would need ≈ 75 °F for 5.7, and run 1's zeros went down
@@ -256,6 +322,21 @@ scale, "35 g" acted like 36.7–39.5 g in its four loadings, while `k` from 5–
 across runs. The acceptance criteria tolerate it; weighing the loads as hung (hanger and string
 included) is the remedy.
 
+The 2026-12-03 run (0, 10, 20, 35 g, up and down) shows the same thing. Its counts per gram rose
+with load: 15.8 for 0–10 g, 17.5 for 10–20 g and 20.6 for 20–35 g, the same on both legs. That
+pulled the fit to 4.17 × 10⁻⁵ (R² 0.996, 14.8 counts residual RMS against ±0.9 per point).
+Converted at the encoder- and certificate-backed 4.73 × 10⁻⁵ (16.34 counts per g at R = 78.8 mm),
+the loads acted like:
+
+| Nominal | Up leg | Down leg |
+| --- | --- | --- |
+| 10 g | 9.7 g | 9.9 g |
+| 20 g | 20.3 g | 21.0 g |
+| 35 g | 39.2 g | 40.0 g |
+
+So "35 g" is again 12–14 % heavy, more than the earlier 36.7–39.5 g. Weigh it before the next mass
+calibration.
+
 ### Findings
 
 **F4 — The brake's hold is finite, and a slip can look like a valid point.** *General; the number
@@ -266,8 +347,8 @@ reading (R² 0.31).
 deflection check against the earlier points catches a mass resting on the floor (a still wheel the
 encoder can't flag), and offers a retake. A slip ends the climb, since heavier masses would only
 slip harder. The hold is now 24000, which extrapolates to ≈ 54–57 mN·m on the test rig and should
-hold 50 g with ~40 % margin. *Not yet run.* On a rig with more pre-stress the derated mass limit
-(§7) ends the climb below 50 g by itself.
+hold 50 g with ~40 % margin. *Not yet run.* A mass that takes the reading outside
+`torque_safe_interval` stops the run (§7).
 
 ### Acceptance
 
@@ -312,11 +393,13 @@ input current", but its own lower curve is convex at low current (1 oz-in at 20 
 The straightest part is unreachable: the sensor's safety limit (7 oz-in) is hit at ≈ 67 % of rated
 current. One line through the whole response is wrong by roughly 100 % in gain.
 
-The test rig's sweep (setpoints 0–20000) follows that lower curve, within the precision of reading
-the graph by eye, if setpoint **≈ 32 900 corresponds to 100 % rated current** (12 V coil). So the
-convexity is the part's real law, not an artefact. The scale is an inference from one board, but
-it points to a general hazard: the register's 65535 would be ≈ 2× rated current, so **nothing in
-the hardware stops the brake at rated torque** (§7).
+The test rig's sweep (setpoints 0–20000) has the lower curve's convex shape, so the convexity is
+the part's real law, not an artefact. It is **stronger than the curve, though**. The driver board
+puts 100 % rated current at setpoint ≈ 41,500 (§7), so the sweep's top is only ≈ 48 % of rated,
+where the datasheet gives ≈ 27 mN·m; the sensor measured ≈ 38.5 mN·m. The curve's shape only lines
+up if 100 % is placed at ≈ 32,900. Either this unit gives ≈ 40 % more torque per amp than the
+typical curve, or the sensor's `k` reads high. Unresolved. Either way, take the brake's torque from
+its calibration, never from the datasheet's current axis.
 *Accounted for:* the calibration returns a **curve**, the lowest-degree polynomial (1 → 2 → 3) that
 fits within tolerance. `torque_at()` evaluates it and `setpoint_for_torque()` inverts it. A single
 gain `k_b` is still reported with the window it is valid over (the longest contiguous straight run;
@@ -349,6 +432,27 @@ The procedure drops to zero and dwells before every point, so every measurement 
 curve. *Test:* with both legs approaching from zero, the up/down gap measures whether the dwell
 resets the particles; thermal drift shows instead as a trend with elapsed time. **Confirmed:**
 0.64 % FS against an 8 % limit.
+**Contradicted on 2026-12-02** (`compare-wheels`, wheel A, first sweep after a rest, 1 s dwell): the
+rising leg read 35 % under the falling one at 8000 and 13 % at 12000, and the brake-off decay rose
+29 % across the sweep, mostly straight after the 16000 point, then held. A 1 s dwell does not reset
+the brake from a rested state. *Mitigation:* every brake sweep now starts with an unrecorded
+conditioning pass through the same setpoints, up and back (`brake_conditioning`), so every
+measured leg follows the same history. *Test:* the brake-off decays of a conditioned sweep should
+not climb.
+
+**F9 — A rested brake reads low on its first rising leg, and leaves drag after high current.**
+*General: B1 remanence.* These are the 2026-12-02 numbers above.
+*Accounted for:* one unrecorded conditioning pass, up and back, before every calibration sweep
+(`brake_conditioning`). In `characterize` it is optional (`--condition`).
+*Confirmed:* after conditioning, up/down fell from 35 % to ≤ 3.4 % and the baseline climb from 29 %
+to ≤ 4.5 % (2026-12-02). Hysteresis was 0.87 % FS (static) and 0.33 % FS (spin-down) on 2026-12-03.
+
+**F10 — The board can accept setpoints while the brake draws no current.** *Test rig, once.* On
+2026-12-02 the brake's supply was off: setpoint 8000 gave 2.4 current counts instead of ≈ 500, and
+the braked points recorded only friction.
+*Accounted for:* every braked point first checks the coil current against
+`brake_min_current_per_setpoint` (0.02 counts per setpoint count) and stops if it is lower.
+`check` fails "Brake responds".
 
 ### Acceptance
 
@@ -380,9 +484,6 @@ with the static method, running both is a genuine cross-check. The curve's *shap
 of `J`, which enters only as a scale factor. What is lost: the zero-current drag, removed with the
 friction by construction, and absolute accuracy beyond `J`'s.
 
-This is the calibration `characterize --check-brake` verifies against: it pushes at 0, 8000, 16000
-and 8000 again and fails beyond `brake_check_tol_pct` (10 %) of this curve.
-
 ### Findings
 
 **F6 — The hand's push contaminated braked coast-downs.** *General: a property of the method.* The
@@ -393,8 +494,8 @@ spin-down/sensor ratio fell with braking, as predicted: 1.01 at setpoint 4000, 0
 at 12000, 0.65 at 16000 and 0.68 at 20000 (`k` = 4.73; 11 % higher at 4.30, same fall). The same
 bias inflated the repeat scatter (12000: 10.0–14.4 mN·m), which failed the curve fit.
 *Accounted for:* the fit now starts at the speed peak (`release_index`, 3-sample mean), which
-simulation puts at 0.99×, and every raw trace is saved. *Not yet confirmed on hardware:* re-run, and
-check that spin-down and static agree at every setpoint.
+simulation puts at 0.99×, and every raw trace is saved. **Confirmed on hardware (2026-12-03):**
+spin-down and static agree within 7 % at every setpoint from 4000 to 16000 (see the result below).
 
 **F7 — The brake-off baseline can drift during a sweep.** *Seen once, on the test rig; cause
 unknown.* On 2026-11-30 it moved 1.127 mN·m over 116 s, both start runs low and both end runs
@@ -428,6 +529,49 @@ because it is **scale-free**: it asks only whether both methods see the same cur
 | Coast-down `R²` | ≥ 0.98 | A curved decay means the brake is grabbing, the push was too soft, or the wheel was touched |
 | Implied / CAD `J` | within 2× | A note: the implied `J` carries the sensor's `k` (±5 %), so it tests CAD to ~10 % at best |
 
+### Result on the test rig (2026-12-03, `data/20261203_105407`)
+
+`calibrate-brake --method both`, conditioned (F9), wheel A. The run used the same day's mass
+calibration, `k` = 4.17 × 10⁻⁵, which reads about 12 % low (A10, §1).
+- **Static:**
+  - 9 points at setpoints 0–16000 and back;
+  - degree-2 curve, RMS 0.19 mN·m;
+  - hysteresis 0.87 % FS, against 35 % on a rested brake (A13, F9);
+  - PASS.
+- **Spin-down:**
+  - 24 coast-downs, 10 of them brake-off; 3 had R² of 0.96–0.98;
+  - degree-2 curve, RMS 0.24 mN·m;
+  - hysteresis 0.33 % FS;
+  - baseline drift 1.5 % of the brake-off decay (F7);
+  - mean speeds 1.00 rising against 0.94 rev/s falling (F8);
+  - peak slip power 0.17 W;
+  - PASS.
+- **Comparison:** shape R² **0.998** (limit 0.99). The implied `J` was 0.89 × CAD at the run's
+  `k`, and is **1.004 × CAD** at 4.73 × 10⁻⁵. PASS.
+
+**F6's fix holds on hardware.** Spin-down against static, with the static torques taken at
+`k` = 4.73 × 10⁻⁵ and the brake-off reading subtracted:
+
+| Setpoint | Static (mN·m) | Spin-down (mN·m) | Spin-down ÷ static | Before the fix (F6) |
+| --- | --- | --- | --- | --- |
+| 4000 | 2.31 | 2.35 | 1.02 | 1.01 |
+| 8000 | 7.04 | 7.54 | 1.07 | 0.95 |
+| 12000 | 14.41 | 14.78 | 1.03 | 0.77 |
+| 16000 | 24.96 | 24.59 | 0.99 | 0.65 |
+
+The fall with braking is gone, and the ratio stays within 1.00 ± 0.07.
+
+**Brake-off, the sensor sees 70 % of the friction** at 4.73 × 10⁻⁵: 1.32 mN·m, against 1.88 mN·m
+from the brake-off decays (0.467 rev/s² × 2π × J). On 2026-12-02 the same comparison gave 64 % (A1).
+
+**Two report lines are misleading.**
+- **Static "Zero-current drag" 0.024 mN·m:** it isn't the measured brake-off reading, which was
+  1.1–1.2 mN·m at the run's `k`.
+- **Spin-down "zero by construction" −0.25 mN·m:** this is the fitted curve's intercept, not a
+  measurement.
+
+Neither enters `torque_at()`.
+
 ---
 
 ## 6. Comparing two wheels (`compare-wheels`)
@@ -453,6 +597,76 @@ load-bearing assumption, and the brake failed its own repeatability on 2026-11-3
 would let brake drift pose as an inertia difference. `--blocks` trades wheel swaps against that
 risk. A run whose blocks turned different ways fails (A5).
 
+**Procedure details.** The first mount of wheel A is followed by one unrecorded conditioning pass
+through the setpoints (A13, F9), so the first measured block starts from the same brake history
+as every later one. For each swap the brake is released and the torque guard is off, because the
+rim is changed with the wheel unplugged and an unplugged sensor reads ~0 counts. After the swap the
+zero is re-checked against the assembly window, with a new prompt until it passes, and the firmware
+interlock that the unplugged sensor tripped is cleared. Every braked point checks that the coil
+draws current (F10).
+
+### Result on the test rig (2026-12-02, `data/20261202_173833`)
+
+Wheel A is the config wheel (1412.65 lb·mm²) and wheel B is CAD 1620 lb·mm². The run used the
+default setpoints 8000, 12000 and 16000, 2 blocks and 2 repeats, with conditioning on.
+
+| | J_B / J_A | vs CAD 1.1468 |
+| --- | --- | --- |
+| **Both blocks (the result)** | **1.1255 ± 0.0225** (SD over 3 setpoints) | **−1.9 %, valid** (limit 3 %) |
+| Block 1 alone | 1.118 (1.148, 1.126, 1.079) | −2.5 % |
+| Block 2 alone | 1.134 (1.082, 1.177, 1.143) | −1.1 % |
+| Per setpoint, both blocks | 1.114, 1.151, 1.111 | |
+| Cross-check: brake-off decay ratio, A / B | 1.13 | −1.5 % |
+
+- **What it says.** The two CAD models agree with the rig's dynamics to within about 2 %. The
+  shortfall is about one standard error (≈ 1.3 % from 6 pairs), so it is not evidence against CAD.
+  This is a ratio: it cannot catch an error common to both models, such as a wrong material
+  density.
+- **Scatter is per pair, not per setpoint.** One A/B pair scatters by about ±4 %, and no setpoint
+  stays high or low in both blocks: 8000 gives 1.148, then 1.082. To tighten the ratio, add repeats
+  or blocks rather than setpoints.
+- **Conditioning worked.** The brake-off decay drifted only +2 to +4.5 % per block (+29 % on the
+  unconditioned first sweep). Up and down legs agree within 3.4 % (35 % before).
+- **The cross-check is independent of the brake.** With the same bearing and leftover brake drag
+  on both rims, the brake-off decays alone give J_B/J_A = 0.322 / 0.285 = 1.13.
+- **Many coast-downs are slightly curved.** Twenty of the 72 fall below R² 0.98, most of them
+  brake-off runs at 0.95–0.98. The worst are a 16000 run at 0.91 and two 12000 runs on wheel B at
+  0.91–0.94. They are kept, because the ratio barely depends on them.
+
+### Sensor against encoder (same run)
+
+Every trace also recorded the torque sensor, so the two instruments can be compared coast-down by
+coast-down. They share no part of the measurement. Encoder: J × 2π × |slope| over the fit window.
+Sensor: the brake-off after-stop reading of that wheel and block minus the mean reading over the
+same window. Braked and unbraked after-stop readings agree (2074–2081 counts), so the brake holds
+no wind-up into the zero.
+
+| Setpoint | Encoder, A | Sensor, A | Encoder, B | Sensor, B |
+| --- | --- | --- | --- | --- |
+| 8000 | 5.64 mN·m | 112 counts | 5.80 mN·m | 115 counts |
+| 12000 | 11.98 mN·m | 246 counts | 11.93 mN·m | 246 counts |
+| 16000 | 19.83 mN·m | 409 counts | 20.47 mN·m | 422 counts |
+
+These are brake torques: braked minus brake-off in the same wheel and block, so friction and zero
+cancel.
+
+| Result | Value |
+| --- | --- |
+| Linearity, all 72 coast-downs (0.6–21 mN·m) | R² **0.998**; residual RMS 0.30 mN·m |
+| Implied `k` (needs CAD J) | **4.77 × 10⁻⁵** from brake torques (R² 0.995); 4.85 × 10⁻⁵ from totals |
+| Implied `k`, wheel A vs B | 4.858 vs 4.848 × 10⁻⁵ (0.2 % apart) |
+| Sensor ÷ encoder at `k` = 4.73 × 10⁻⁵ | **0.96 ± 0.04** per coast-down |
+| Same at `k` = 4.30 × 10⁻⁵, and at 3.69 × 10⁻⁵ | 0.87 ± 0.04, and 0.75 ± 0.03 |
+| Brake-off friction, encoder vs sensor | 1.30 vs 0.83 mN·m: the sensor sees **64 %** (A1, §2) |
+
+- **`k` and J agree independently.** The masses give `k`, and CAD gives J. The two routes meet
+  within 1–3 % at `k` = 4.73 × 10⁻⁵, so both are right to a few %. Spin-down and the sensor alone
+  could only fix J/k. What closes the loop is that the masses and CAD are independent.
+- **One more inertia check.** Each wheel's encoder torque uses its own CAD J, and both give the
+  same `k` to 0.2 %.
+- **The sensor is good for brake torque, not for friction.** It is linear, and within ±4 % of
+  the encoder per reading. But it misses a constant ≈ 0.5 mN·m, about a third of the friction.
+
 ---
 
 ## 7. Safety
@@ -464,49 +678,82 @@ risk. A run whose blocks turned different ways fails (A5).
 | Brake rated torque (B1, 100 % current) | 16 oz-in = **0.113 N·m** |
 | Ratio | **brake = 1.6 × sensor rated** |
 
-> **The brake can destroy the torque sensor.** The margin is negative: at rated current the brake
-> exceeds the sensor's safe overload, and the register can command ≈ 2× rated current (F5). No
-> setpoint is safe by arithmetic alone, so the guard is on the *measured* torque.
+> **The brake sets a capacity, not a torque.** It transmits only what something else applies to the
+> wheel, up to that capacity, so the torque through the sensor is
+> `min(applied torque, brake capacity)`. An energised brake on a stationary, untouched wheel loads
+> the sensor with nothing but the mount's pre-stress. Applied torque comes from a hanging mass, a
+> hand, or the spinning wheel's own inertia decelerating against the brake, which is exactly what
+> the brake sweeps do. A hand needs only ≈ 1.4 N at the rim for 113 mN·m.
+>
+> **The brake can therefore destroy the sensor whenever the wheel is driven.** The capacity at rated
+> current exceeds the sensor's safe overload, and so does the capacity at the setpoint clamp (table
+> below). The guard is therefore on the *measured* torque.
 
 **A14 — The sensor is never overloaded.** **Confirmed on the test rig in one direction:** its peak
 total torque was ~32–35 % of rated. The guard is two-sided, which covers the other.
 
 ### Mitigations
 
-- **Firmware interlock.** `EnableTorqueLimit` (register 40) clears the setpoint when the sensor hits
-  maximum, and `TorqueLimitState` must then be cleared before the brake responds. Every sweep checks
-  it after each point, and on a trip resets it and aborts rather than record unbraked coast-downs
-  under braked setpoints.
-- **Live guard.** Every sweep aborts once the reading leaves ±`brake_safety_fraction_fs` (70 %) of
-  FS around the **true zero**, in either direction, so the pre-stress counts with its sign (F2).
-- **Calibration gating.** A failed torque calibration never converts counts. It arms the guard only
-  above `torque_guard_min_r2` (0.99), since a ±70 % band needs `k` only to a few percent.
-- **Clamp and release.** Setpoint writes are clamped to `brake_max_setpoint_raw`, and the setpoint
-  returns to 0 on exit, including on exception.
+- **Firmware interlock.** `EnableTorqueLimit` (register 40) clears the setpoint when the board's
+  low-pass-filtered raw torque leaves **100–3995 counts** (≈ ±130 % of rated), checked every 1 ms
+  (`RAW_TORQUE_SENSOR_MIN/MAX` in the driver's `firmware/inc/config.h`). `TorqueLimitState` must
+  then be cleared before the brake responds. Every sweep and `check` read it, and on a trip reset it
+  and abort rather than record unbraked coast-downs under braked setpoints.
+- **Live guard.** `check`, every sweep, every static point and `compare-wheels` release the brake
+  and stop once the reading leaves `torque_safe_interval` (**500–3500 counts**). That is ≈ 104 %
+  of rated below 2048 and ≈ 97 % above it at `k` = 4.73 × 10⁻⁵ (94 % / 88 % at 4.3 × 10⁻⁵). It is
+  in absolute counts, so it needs no torque calibration to be armed and counts pre-stress with its
+  sign (F2).
+- **Clamp, ramp and release.** Setpoint writes are clamped to `brake_max_setpoint_raw`, and
+  increases are ramped over `brake_ramp_s`. The setpoint returns to 0 at once on exit, including on
+  exception.
 
 ### Setting the setpoint ceiling
 
-`brake_max_setpoint_raw` (**24000**) clamps every write in software; the register accepts 65535.
-24000 was a placeholder with headroom above the sweep's top (20000), with no derivation recorded.
-It is one constant for every rig, so it has to be safe for the worst rig `check` lets through: a
-zero 500 counts from 2048 (≈ 24 mN·m of pre-stress). The table uses the test rig's brake curve and
-`k` = 4.73; above 20000 the quadratic fit and the datasheet curve bracket the range.
+`brake_max_setpoint_raw` clamps every write in software. It protects the **brake**, not the sensor:
+`brake_safe_current_fraction` (**60 %**) of `brake_rated_setpoint_raw`, the setpoint at the B1's
+rated 0.13 A, which gives **24,900**.
+
+**Where 41,500 comes from (the driver board).** The
+[treadmill-driver](https://github.com/AllenNeuralDynamics/harp.device.treadmill-driver) (HW 0.2.1,
+FW 0.1.3) is a linear current sink: `i = V_dac / 16` (0.08 Ω sense, INA180A4 gain 200), with an
+LTC2641 DAC spanning the full 16-bit register at ≈ 3.3 V. So 65535 ≈ 0.20 A and 0.13 A ≈
+41,300–41,700. The board's own current read-back confirms the scale: on 2026-12-01 it gave 0.0623
+counts per setpoint count, where the design predicts 0.0625. A 12 V supply limits an 87 Ω coil to
+≈ 138 mA (≈ 106 % of rated, setpoint ≈ 43,800), so the hardware saturates near rated current by
+itself. *Not confirmed:* the exact DAC/ADC reference (±1 %), and that the fitted brake is the 12 V
+B1 (the board's README names a B5ZD).
+
+**What the sensor would see.** The table is the worst case: the wheel driven hard enough to slip,
+so the sensor carries the full capacity. A stationary wheel sees none of it. It uses the test rig's
+brake curve and `k` = 4.73. Above the sweep's top (20000) it is extrapolated, bracketed by the
+quadratic fit and the datasheet curve's shape fitted to the measured points. The worst allowed rig
+is the one the zero gate lets through: a zero 500 counts from 2048 (≈ 24 mN·m of pre-stress).
 
 | Setpoint | Total through the sensor, pre-stress **adding** | | Pre-stress **opposing** |
 | --- | --- | --- | --- |
 | | *test rig (≈ 15 mN·m)* | *worst allowed (500 counts)* | *worst allowed* |
 | 20000 (top of the sweep) | 78 % of rated | 90 % | 23 % |
-| **24000 (the clamp)** | **100–103 %** | **112–115 %** | 45–48 % |
-| Destruction (150 %) reached at | ≈ 29800–31100 | ≈ 28400–29500 | — |
+| 24000 (the hold) | 100–103 % | 112–115 % | 45–48 % |
+| **24,900 (the clamp)** | **106–109 %** | **118–121 %** | 51–54 % |
+| 31,125 (75 % of rated, the earlier clamp) | 150–163 % | 162–175 % | 95–108 % |
+| Destruction (150 %) reached at | ≈ 29,800–31,100 | ≈ 28,400–29,500 | — |
 
-**The clamp is a backstop, not the limit.** Even with no guard armed, the worst allowed pre-stress
-and the wheel turned the adverse way, 24000 stays well short of destruction. The live guard
-enforces the ±70 % policy, and it is what stops an adverse-direction sweep at 20000 on any rig. A
-clamp derived from the curve (`setpoint_for_torque`) must assume the pre-stress adds, which gives
-≈ 18500 on the test rig: below the 20000 the sweep needs, for protection the guard already gives.
+**At the clamp, a driven wheel overloads the sensor but should not destroy it.** It can push the
+sensor past rated (up to ≈ 121 %), but it stays below the 150 % safe overload, a margin of about
+5,000 setpoint counts on the extrapolated curve. It also stays below the firmware interlock
+(≈ 130 %), so that interlock would not trip. The live guard (≈ 100 % of rated, polled every
+≈ 10 ms) is what stops it, and a sharp enough shock can outrun a polled guard. No setpoint the code
+uses goes above 24000. The self-test commands the clamp only for its clamp check, on a wheel that
+must be left alone.
 
-Recheck 24000 if a different brake or driver is fitted. A brake unit stronger than the test rig's,
-or a smaller `k`, shifts every number here (at `k` = 4.3 × 10⁻⁵, ~9 % lower).
+**Ramped engagement.** Every setpoint increase is ramped over `brake_ramp_s` (0.5 s) rather than
+stepped, with the torque checked between steps. Any breach releases the brake at once, and releases
+are never ramped.
+
+Recheck `brake_rated_setpoint_raw` if a different brake, coil voltage or driver is fitted. A
+stronger brake unit, or a smaller `k`, shifts every number in the table (at `k` = 4.3 × 10⁻⁵,
+~9 % lower).
 
 ### Mass limits
 
@@ -516,19 +763,20 @@ or a smaller `k`, shifts every number here (at `k` = 4.3 × 10⁻⁵, ~9 % lower
 | 10 g | 0.0077 N·m | 11 % |
 | 20 g | 0.0155 N·m | 22 % |
 | 35 g | 0.0270 N·m | 38 % |
-| 50 g (heaviest default) | 0.0386 N·m | 55 % |
+| 50 g (heaviest in the full set; the default stops at 35 g) | 0.0386 N·m | 55 % |
 | **91 g** | **0.0706 N·m** | **100 % — rated capacity, do not reach** |
 | 137 g | 0.106 N·m | **150 % — safe overload, destruction above** |
 
 **The hold setpoint does not load the sensor:** a held mass puts `m·g·R` through it whatever the
-setpoint. It matters only if the wheel is forced by hand against the hold, which is bounded by the
-brake's capacity (the 24000 row above).
+setpoint, because the brake transmits only the applied torque. It matters only if the wheel is
+forced by hand beyond the hold, which is bounded by the brake's capacity (the 24000 row above).
 
-**The mass limit is derated per rig.** The code refuses loads beyond `torque_safety_fraction_fs`
-(80 % of rated, 73 g on a centred mount) minus the rig's measured pre-stress, whichever side the
-mass hangs on, and prints the limit before the first point. A heavier mass ends the climb. On the
-test rig the limit is ≈ 54 g, so 5–50 g fits; at the 500-count worst case it is ≈ 42 g, and the
-climb stops at 35 g. The brake's hold (F4) is the other limit.
+**The masses are limited live, not in advance.** No mass ceiling is computed before the run. Every
+reading of every point, settling included, is checked against `torque_safe_interval`. A mass that
+takes it outside releases the brake and stops the calibration (points so far are saved); drop it
+and anything heavier from `cal_masses_kg`. On the test rig 50 g with pre-stress adding is ≈ 76 % of
+rated, and ≈ 88 % at the 500-count worst case, so 5–50 g stays inside. The brake's hold (F4) is the
+other limit.
 
 > The sensor is destroyed somewhere above **137 g**. 
 
@@ -549,7 +797,9 @@ assembly document:
 
 ## 8. Status: what holds, what was found, and which procedures are valid
 
-All evidence comes from **one rig**: two batteries on 2026-12-01 and one sweep on 2026-11-30. A
+All evidence comes from **one rig**: two batteries on 2026-12-01, one sweep on 2026-11-30 and the
+`compare-wheels` runs on 2026-12-02, and a mass calibration and a `calibrate-brake --method both`
+on 2026-12-03. A
 status of "confirmed" means confirmed there. Of the routine's checks, `characterize` repeats A2 on
 every wheel; the others would need repeating on a second rig before being called general.
 
@@ -557,19 +807,19 @@ every wheel; the others would need repeating on a second rig before being called
 
 | # | Assumption | Used by | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| A1 | Every retarding torque crosses the sensor | sensor-based friction | **Open** | Sensor's share 55–122 % depending on its zero (F3) |
+| A1 | Every retarding torque crosses the sensor | sensor-based friction | **Contradicted** for friction; holds for brake torque | 12-01: share 55–122 % depending on its zero (F3). 12-02: 64 %, a constant ≈ 0.5 mN·m missing; brake torque linear (R² 0.998). 12-03: 70 % brake-off; static and spin-down brake torques agree within 7 % (§5) |
 | A2 | Friction is constant (Coulomb) | `characterize` | **Confirmed** | R² 0.988–0.998; slope within 5 % across launch speeds |
-| A3 | The CAD inertia is right | `characterize`, spin-down | **Confirmed to ~10 %** | Mass-anchored 0.99× and 1.06× CAD |
+| A3 | The CAD inertia is right | `characterize`, spin-down | **Confirmed to a few %** absolute; **to ~2 %** relative between two wheels | Mass-anchored 0.99× and 1.06× CAD; implied by `--method both` 1.004× CAD at `k` 4.73 × 10⁻⁵ (12-03); `compare-wheels` J_B/J_A 1.1255 vs CAD 1.1468 (−1.9 %); encoder vs mass-calibrated sensor 0.96 ± 0.04 |
 | A4 | The mouse adds no meaningful friction | `characterize` | **Open** (argued) | 21–25 g, head-fixed; not measured |
 | A5 | Rotation direction doesn't matter | everything | **Open** | Every push so far went one way |
-| A6 | The sensor is linear | `calibrate-torque` | **Confirmed** within mass tolerance | Nonlinearity 1.88 % FS (limit 2.02 %) |
+| A6 | The sensor is linear | `calibrate-torque` | **Confirmed** within mass tolerance | Nonlinearity 1.88 % FS (limit 2.02 %); certificate ≤ 0.02 % FS; linear against the encoder (R² 0.998) |
 | A7 | `r₀` is stable within a session | `calibrate-torque` | **Confirmed** | Zero return 5.7 counts; heat < 1 count |
 | A8 | No hysteresis in the load path | `calibrate-torque` | **Confirmed** | Up/down 0.97 % FS (limit 2 %) |
 | A9 | String tangential and vertical | `calibrate-torque` | By argument | Second order; negligible below ~5° |
-| A10 | Each nominal mass is the load hung | `calibrate-torque` | **Open** beyond ±5 % | "35 g" acts like 36.7–39.5 g |
+| A10 | Each nominal mass is the load hung | `calibrate-torque` | **Contradicted** for "35 g" | It acts like 36.7–39.5 g (12-01) and 39.2–40.0 g (12-03, at the certificate-backed `k`); 10 g and 20 g within ±5 % |
 | A11 | Running torque, not breakaway, is measured | brake, both methods | By procedure | Always measured while slipping |
 | A12 | Brake torque is speed-independent | brake, both methods | **Confirmed** | Flat within each coast-down; ≤ 0.3 W |
-| A13 | Remanence is avoided by approaching from zero | brake, both methods | **Confirmed** | Up/down 0.64 % FS (limit 8 %) |
+| A13 | Remanence is avoided by approaching from zero | brake, both methods | **Contradicted** for a rested brake | Up/down 0.64 % FS on 12-01; 35 % at 8000 on the first 12-02 sweep. Conditioning pass added: 0.87 % (static) and 0.33 % (spin-down) FS on 12-03 |
 | A14 | The sensor is never overloaded | everything that drives the brake | **Confirmed** (one direction) | Peak ~32–35 % of rated; guard two-sided |
 
 ### Findings, and how each is handled
@@ -580,32 +830,38 @@ differ.
 
 | # | Finding (was assumed otherwise) | Scope | How the procedure accounts for it | Verified |
 | --- | --- | --- | --- | --- |
-| F1 | 2048 fixes the zero, not the scale | General | `k` only from masses; no N·m before a torque calibration | Yes |
-| F2 | A mount can be pre-stressed outside the assembly band | Test rig | `r₀` fitted; guard on the true zero, two-sided; masses derated per rig; `check` limit 500 counts; safety margins worked for that limit | Yes. Remedy: re-seat |
+| F1 | 2048 fixes the zero, not the scale | General | Measured `k` from masses; nominal `k` (certificate average × gain 256) for `characterize`. The certificate checks it: a gain of 256 gives 4.725 × 10⁻⁵ (§1) | Yes |
+| F2 | A mount can be pre-stressed outside the assembly band | Test rig | `r₀` fitted; guard in absolute counts (500–3500), two-sided; zero gate 500 counts; safety margins worked for that limit | Yes. Remedy: re-seat |
 | F3 | The sensor's zero is uncertain by about the friction signal | Test rig | Friction from the encoder only; brake torques taken as differences; drag intercept unused | By design |
-| F4 | The brake's hold is finite, and a slip can pass as a point | General | Slip from settling, deflection check, retake, slip ends the climb; hold raised to 24000 | Checks in tests; **24000 hold not yet run** |
+| F4 | The brake's hold is finite, and a slip can pass as a point | General | Slip from settling, deflection check, retake, slip ends the climb; hold raised to 24000 | Checks in tests. The 24000 hold held 35 g on 2026-12-03; **50 g not yet run** |
 | F5 | The brake is convex, with no single gain | General | Curve of degree ≤ 3, inverted numerically; nonlinearity a note | Yes |
-| F6 | The push contaminated braked coast-downs | General | Fit from the speed peak; raw traces saved | **Simulation only** |
-| F7 | The brake-off baseline can drift | Test rig, once | Interleaved baselines fitted against time; per block in `compare-wheels`; rejected above 10 % | In use since 2026-12-01 |
+| F6 | The push contaminated braked coast-downs | General | Fit from the speed peak; raw traces saved | Yes: spin-down ÷ static 0.99–1.07 at 4000–16000 on 2026-12-03, was 1.01 → 0.65 (§5) |
+| F7 | The brake-off baseline can drift | Test rig, once | Interleaved baselines fitted against time; per block in `compare-wheels`; rejected above 10 % | In use since 2026-12-01. Mostly brake remanence (F9): +2 to +4.5 % per block once conditioned |
 | F8 | Push strength moved the fit band | General | Closed 0.5–2 rev/s band; speed test removes the brake-off tilt | Yes |
+| F9 | A rested brake reads low on its first rising leg, and leaves drag after high current | General (B1 remanence) | One unrecorded conditioning pass up and back before every brake sweep (`brake_conditioning`) | Yes: up/down 35 % → ≤ 3.4 %, baseline climb 29 % → ≤ 4.5 % (2026-12-02) |
+| F10 | The board can accept setpoints while the brake draws no current | Test rig, once (brake unpowered) | Each braked point checks the coil current (`brake_min_current_per_setpoint`); `check` fails "Brake responds" | Yes: 2.4 counts at 8000 on 2026-12-02 |
 
 ### Which procedures are valid on the test rig
 
 | Procedure | Rests on | Status today |
 | --- | --- | --- |
-| `characterize` (routine) | A2–A5, F3 | **Valid.** Two runs agree within 3 % (CV 2.6–3.6 %). It always fitted from the velocity peak, so F6 never touched it. Push the same way every time until A5 is tested |
-| `calibrate-torque` | A6–A10, F1, F2, F4 | **Valid to ±5 % in `k`, one torque sign.** The 2nd 2026-12-01 run is accepted. The new 24000 hold with 50 g is untested |
-| `calibrate-brake` (static) | A11–A13, F5, a valid `k` | **Method valid; the saved 2026-12-01 result is not.** It was converted with run 1's failed torque calibration (`k` = 3.06 × 10⁻⁵, R² 0.31) before the code refused invalid calibrations, so its torques are 35 % low. Its raw counts are sound: refit them, or re-run |
-| `calibrate-brake --method spindown` | A3, A11–A13, F6–F8 | **Not yet valid.** The 2026-12-01 result failed its curve fit because of F6. Re-run with the fix. `--check-brake` needs this calibration |
-| `--method both` | both of the above | **Not yet valid.** It failed shape `R²` (0.989 < 0.99). Its implied `J` of 0.98× CAD is an accident: static torques 35 % low from the wrong `k`, spin-down torques ~35 % low at high setpoints from F6 |
-| `compare-wheels` | A3, A5, F7 | **Untested** on the rig |
+| `characterize` (routine) | A2–A5, F6–F9; nominal `k` (§1) for the sensor columns | **Valid, but the new push sequence is not yet run on hardware.** The old brake-off-only version agreed within 3 % across two runs (CV 2.6–3.6 %). The new one fits the same 0.5–2 rev/s band as the validated spin-down calibration. Push the same way every time until A5 is tested |
+| `calibrate-torque` | A6–A10, F1, F2, F4 | **Valid to ±5 % in `k`, one torque sign.** The 2nd 2026-12-01 run is accepted, and the encoder cross-check (§6) agrees with it to 1–3 %. The 2026-12-02 run (`k` 3.69 × 10⁻⁵) failed on hysteresis and is 23 % off the cross-check: repeat it on the re-seated mount. The 2026-12-03 run (`k` 4.17 × 10⁻⁵) passed but is 12 % low from the heavy "35 g" (A10); don't use it |
+| `calibrate-brake` (static) | A11–A13, F5, a valid `k` | **Method valid; the saved 2026-12-03 result is 12 % low.** Its shape and hysteresis are sound, but it was converted with that day's 4.17 × 10⁻⁵ (A10). Multiply its torques by 1.134, or re-run with a sound `k`. The 2026-12-01 result is 35 % low for the same reason: it used run 1's failed torque calibration (`k` 3.06 × 10⁻⁵, R² 0.31) |
+| `calibrate-brake --method spindown` | A3, A11–A13, F6–F8 | **Valid.** The 2026-12-03 result passed with F6 fixed and the brake conditioned, and it agrees with the static method within 7 % (§5) |
+| `--method both` | both of the above | **Valid.** On 2026-12-03 the shape R² was 0.998, and the implied `J` is 1.004 × CAD at `k` 4.73 × 10⁻⁵ (0.89 at the run's `k`) |
+| `compare-wheels` | A3, A5, F7, F9 | **Valid.** On 2026-12-02 it gave J_B/J_A within 1.9 % of CAD (2 blocks, conditioned). Each pair scatters by ±4 %, so use more repeats for a tighter ratio |
 | Overload guard | F1, F2, a near-valid `k` | **Valid**, two-sided |
 
 ### What to run next
 
-1. `calibrate-torque` at the new 24000 hold, 5–50 g, masses on the usual side: confirms F4's fix.
-2. `calibrate-brake --method both`: confirms F6's fix, replaces the bad static result, and makes
-   `--check-brake` usable.
-3. Five `run` trials pushed one way and five the other: tests A5 and resolves A1.
-4. Weigh the calibration loads as hung: closes A10 and tightens `k` below ±5 %.
+1. Weigh the calibration loads as hung, the "35 g" first, then repeat `calibrate-torque` at the
+   24000 hold with 5–50 g: closes A10, tests 50 g against F4's fix, and should land near 4.73 × 10⁻⁵.
+2. The new `characterize` on the test rig. Its braked sensor ÷ encoder should be about 1.05: the
+   nominal `k` (4.95 × 10⁻⁵) is 4.7 % above the rig's encoder-verified 4.73 × 10⁻⁵ (as expected
+   if certificate 460265, 1.4252 mV/V, is the rig's unit). Its brake-off share should be about 67–73 %.
+3. Five `run` trials pushed one way and five the other: tests A5, and tells apart the causes of
+   A1's constant ≈ 0.5 mN·m shortfall.
+4. Find the rig sensor's own certificate (by serial) and the board's amplifier gain: with them,
+   `k` follows without masses (§1).
 5. If A1 still shows a shortfall, free every cable on the live side and repeat step 3.

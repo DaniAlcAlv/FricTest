@@ -16,6 +16,7 @@ from harp.serial import open_device
 
 from ..config import Config
 from ..models import Sample
+from .base import ramp_brake
 
 treadmill = create_device_module((files(__package__) / "device.yml").read_text(encoding="utf-8"))
 
@@ -58,8 +59,9 @@ class HarpTreadmill:
     setpoint, and only after `confirm` grants permission.
 
     `torque`: True/False to force, None to auto-detect a plugged-in sensor.
-    `allow_brake`: opt in to driving the brake (calibration only). The brake can overload the
-    torque sensor -- see docs/calibration.md section 7 -- so this is never on by default.
+    `allow_brake`: opt in to driving the brake (calibration only). A brake setpoint is a torque
+    capacity: if the wheel is then driven, the sensor sees up to that capacity, which can exceed
+    its overload -- see docs/calibration.md section 7 -- so this is never on by default.
     """
 
     def __init__(self, cfg: Config, torque: bool | None = None,
@@ -71,6 +73,10 @@ class HarpTreadmill:
         self._dev = None
         self.has_torque = bool(torque)
         self.brake_capable = allow_brake
+        self.interlock_was_latched = False
+        # Last setpoint the board accepted: the start of the next ramp. Opening checks the
+        # brake is off (check_brake_off), so 0 is right at open.
+        self._setpoint = 0
 
     def __enter__(self) -> Self:
         # Passing the module makes Harp verify the board's WhoAmI against device.yml.
@@ -84,6 +90,15 @@ class HarpTreadmill:
                 # Firmware interlock: clears the brake setpoint if the torque sensor rails.
                 # The brake outranges the sensor, so this must stay on. Write-only register.
                 self._dev.write(treadmill.EnableTorqueLimit, 1)
+                # A latch left from before this session (the board boots with the interlock on and
+                # its filter at 0, so it can trip at power-up; or an earlier run) blocks every
+                # setpoint write until cleared. Clear it now; if the torque really is out of range
+                # the firmware re-trips within ~1 ms and the next write fails loudly.
+                self.interlock_was_latched = self.torque_limit_tripped()
+                if self.interlock_was_latched:
+                    self.clear_torque_limit()
+                    print("Note: the board's torque interlock was latched from before this "
+                          "session; cleared.")
         except Exception:
             self.__exit__()
             raise
@@ -130,22 +145,35 @@ class HarpTreadmill:
             f"Brake load current is {current}; the brake appears active. "
             "Disconnect it before measuring friction.")
 
-    def set_brake(self, setpoint_raw: int) -> None:
+    def _write_setpoint(self, value: int) -> None:
+        # Record the setpoint only once the board has accepted it, so a refused write
+        # (interlock latch) leaves the ramp start where the board actually is.
+        self._dev.write(treadmill.BrakeCurrentSetPoint, value)
+        self._setpoint = value
+
+    def set_brake(self, setpoint_raw: int, on_step: Callable[[], object] | None = None) -> None:
         """Write BrakeCurrentSetPoint, clamped to brake_max_setpoint_raw.
 
-        Only available when the device was opened with allow_brake=True: an uncommanded
-        brake can drive more torque through the RTS-10 than it is rated for.
+        An increase is ramped over cfg.brake_ramp_s, calling `on_step` between writes; a
+        decrease is immediate (ramp_brake). Only available when the device was opened with
+        allow_brake=True: an uncommanded brake can drive more torque through the RTS-10 than
+        it is rated for.
         """
         if not self.brake_capable:
             raise BrakeNotAllowedError(
                 "Brake use was not enabled. Open HarpTreadmill(allow_brake=True) to command "
                 "the brake (the CLI does this for every command that needs it).")
         value = max(0, min(int(setpoint_raw), self._cfg.brake_max_setpoint_raw))
-        self._dev.write(treadmill.BrakeCurrentSetPoint, value)
+        ramp_brake(self._write_setpoint, getattr(self, "_setpoint", 0), value,
+                   self._cfg.brake_ramp_s, self._cfg.brake_ramp_step_s, on_step)
 
     def torque_limit_tripped(self) -> bool:
-        """True if the firmware torque interlock has fired and cleared the setpoint."""
-        return self._read(treadmill.TorqueLimitState) > 1
+        """True if the firmware torque interlock has fired and cleared the setpoint.
+
+        Any nonzero value: the firmware sets the latch to exactly 1 (main.cpp,
+        update_torque_limit_monitor), although device.yml says "greater than 1".
+        """
+        return self._read(treadmill.TorqueLimitState) != 0
 
     def clear_torque_limit(self) -> None:
         """Re-enable the brake after the interlock fired.
@@ -154,6 +182,7 @@ class HarpTreadmill:
         setpoint writes until this is cleared.
         """
         self._dev.write(treadmill.TorqueLimitState, 0)
+        self._setpoint = 0         # the firmware zeroed the setpoint when it tripped
 
     def _detect_torque(self) -> bool:
         """A plugged-in sensor is noisy and off the rails; a floating/absent one is not."""

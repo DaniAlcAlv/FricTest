@@ -23,5 +23,9 @@ Thumbs.db
 data/
 *.egg-info/
 
+# Generated analysis output
+mouse-torque/results/
+friction_table.csv
+
 # Claude Code
 .claude/

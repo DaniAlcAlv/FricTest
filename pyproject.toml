@@ -11,6 +11,8 @@ dependencies = ["harp", "numpy", "pandas", "matplotlib"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# mouse-torque/friction_table.ipynb: a kernel for VS Code / Jupyter, and nbclient to run it headless
+notebook = ["ipykernel", "nbclient", "nbformat"]
 
 [project.scripts]
 frictest = "frictest.cli:main"

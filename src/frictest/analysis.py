@@ -56,55 +56,180 @@ def analyze(trial: Trial, cfg: Config) -> TrialResult:
 
 
 @dataclass(frozen=True)
+class PushRecord:
+    """One push of the characterization sequence, as recorded."""
+    setpoint_raw: int
+    t_s: float                       # since the sequence started
+    slope_rev_s2: float              # decay slope over the fit band, negative
+    r2: float
+    speed_mean_rev_s: float
+    current_mean_raw: float
+    direction: int
+    torque_rest_raw: float = NAN     # still wheel just before the push, same brake state
+    torque_coast_raw: float = NAN    # mean while coasting through the fit band
+
+
+@dataclass(frozen=True)
+class PushTorque:
+    """One push, in N*m by both routes."""
+    index: int
+    setpoint_raw: int
+    t_s: float
+    slope_rev_s2: float
+    r2: float
+    current_mean_raw: float
+    direction: int
+    delta_counts: float              # coasting minus rest reading (NaN without a sensor)
+    encoder_nm: float                # J * 2pi * |slope|: everything retarding the wheel
+    sensor_nm: float                 # k * |delta|: what crosses the sensor
+    encoder_brake_nm: float          # encoder_nm minus the brake-off value at t; NaN when off
+    sensor_brake_nm: float           # same for the sensor
+
+
+@dataclass(frozen=True)
+class LevelSummary:
+    """All pushes at one setpoint."""
+    setpoint_raw: int
+    n: int
+    current_mean_raw: float
+    encoder_mean_nm: float
+    encoder_sd_nm: float
+    encoder_cv_pct: float
+    sensor_mean_nm: float
+    sensor_sd_nm: float
+    encoder_brake_mean_nm: float     # NaN for brake-off
+    encoder_brake_cv_pct: float
+    sensor_brake_mean_nm: float
+    # Sensor over encoder: of the total for brake-off (the friction share the sensor sees, A1),
+    # of the brake-only torque for a braked level.
+    sensor_over_encoder: float
+    min_r2: float
+
+
+@dataclass(frozen=True)
 class Characterization:
-    """Routine verdict on one wheel system: its friction in N*m and whether to trust it."""
+    """One wheel: friction and brake torques in N*m from the encoder and the sensor, plus a verdict."""
     label: str
     inertia_kg_m2: float
-    n_trials: int
-    friction_nm: tuple[float, ...]       # per trial
+    k_nm_per_count: float            # the sensor scale used (nominal, from the datasheet)
+    n_pushes: int
+    friction_nm: tuple[float, ...]   # encoder, per brake-off push
     friction_mean_nm: float
     friction_sd_nm: float
     friction_cv_pct: float
-    trend_pct: float                     # change across the run, % of the mean
+    trend_pct: float                 # brake-off change across the sequence, % of the mean
     min_r2: float
     directions: tuple[int, ...]
     expected_range_nm: tuple[float, float] | None
+    levels: tuple[LevelSummary, ...]
+    pushes: tuple[PushTorque, ...]
     valid: bool
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
 
-def characterize(results: list[TrialResult], inertia_kg_m2: float, cfg: Config, label: str = "",
-                 expected_range_nm: tuple[float, float] | None = None) -> Characterization:
-    """Friction torque per trial, tau = J * 2pi * |slope|, and the checks that make it usable.
+def _cv_pct(x: np.ndarray) -> tuple[float, float, float]:
+    """(mean, sd, CV %), NaN where undefined."""
+    x = x[np.isfinite(x)]
+    if not len(x):
+        return NAN, NAN, NAN
+    mean = float(x.mean())
+    sd = float(x.std(ddof=1)) if len(x) > 1 else NAN
+    return mean, sd, (abs(sd / mean) * 100 if mean else NAN)
 
-    Fails only on what makes the number wrong: a decay that is not straight (friction is not
-    constant, or the wheel was touched), trials that disagree, or friction outside the band
-    expected for this wheel type. Drift and mixed push directions are reported, not failed.
+
+def _over_time(t: np.ndarray, y: np.ndarray):
+    """Brake-off value as a function of time: a line through the brake-off pushes.
+
+    The brake-off runs are spread through the sequence, so the bearing's slow drift is
+    subtracted at each braked push's own time instead of as one average (finding F7).
     """
-    if not results:
-        raise ValueError("No trials to characterize.")
-    slopes = np.array([abs(r.slope_rev_s2) for r in results])
-    tau = inertia_kg_m2 * 2 * np.pi * slopes
-    mean = float(tau.mean())
-    sd = float(tau.std(ddof=1)) if len(tau) > 1 else NAN
-    cv = abs(sd / mean) * 100 if mean else NAN
-    trend = (float(np.polyfit(np.arange(len(tau)), tau, 1)[0]) * (len(tau) - 1) / mean * 100
-             if len(tau) > 2 and mean else NAN)
-    r2s = [r.r2_linear for r in results]
-    min_r2 = float(np.nanmin(r2s))
-    directions = tuple(r.direction for r in results)
+    ok = np.isfinite(y)
+    t, y = t[ok], y[ok]
+    if not len(y):
+        return lambda ts: NAN
+    if len(y) >= 2 and np.ptp(t) > 0:
+        k, c = np.polyfit(t, y, 1)
+        return lambda ts: float(k * ts + c)
+    m = float(y.mean())
+    return lambda ts: m
+
+
+def characterize(records: list[PushRecord], inertia_kg_m2: float, k_nm_per_count: float,
+                 cfg: Config, label: str = "",
+                 expected_range_nm: tuple[float, float] | None = None) -> Characterization:
+    """Every push in N*m by two routes, summarised per setpoint, with the checks that matter.
+
+    - Encoder: tau = J * 2pi * |slope|, everything that retards the wheel.
+    - Sensor: tau = k * |coasting - rest|, with each push's own rest reading as its zero.
+
+    For a braked push both are also given brake-only, minus the brake-off value at that moment.
+    Fails only on what makes the encoder numbers wrong: a decay that is not straight, pushes at
+    one level that disagree, or friction outside the band expected for this wheel type. The
+    sensor never fails it: on the test rig it sees only part of the friction (assumption A1).
+    """
+    if not records:
+        raise ValueError("No pushes to characterize.")
+    scale = inertia_kg_m2 * 2 * np.pi
+    t = np.array([r.t_s for r in records], dtype=float)
+    enc = scale * np.abs(np.array([r.slope_rev_s2 for r in records], dtype=float))
+    delta = np.array([r.torque_coast_raw - r.torque_rest_raw for r in records], dtype=float)
+    sen = k_nm_per_count * np.abs(delta)
+    off = np.array([r.setpoint_raw == 0 for r in records])
+    enc_off_at = _over_time(t[off], enc[off])
+    sen_off_at = _over_time(t[off], sen[off])
+
+    pushes = []
+    for i, r in enumerate(records):
+        braked = r.setpoint_raw != 0
+        pushes.append(PushTorque(
+            index=i + 1, setpoint_raw=r.setpoint_raw, t_s=r.t_s, slope_rev_s2=r.slope_rev_s2,
+            r2=r.r2, current_mean_raw=r.current_mean_raw, direction=r.direction,
+            delta_counts=float(delta[i]), encoder_nm=float(enc[i]), sensor_nm=float(sen[i]),
+            encoder_brake_nm=float(enc[i] - enc_off_at(t[i])) if braked else NAN,
+            sensor_brake_nm=float(sen[i] - sen_off_at(t[i])) if braked else NAN))
+
+    levels = []
+    for u in sorted({p.setpoint_raw for p in pushes}):
+        ps = [p for p in pushes if p.setpoint_raw == u]
+        e_mean, e_sd, e_cv = _cv_pct(np.array([p.encoder_nm for p in ps]))
+        s_mean, s_sd, _ = _cv_pct(np.array([p.sensor_nm for p in ps]))
+        eb_mean, _, eb_cv = _cv_pct(np.array([p.encoder_brake_nm for p in ps]))
+        sb_mean = _cv_pct(np.array([p.sensor_brake_nm for p in ps]))[0]
+        num, den = (s_mean, e_mean) if u == 0 else (sb_mean, eb_mean)
+        ratio = num / den if den and np.isfinite(den) else NAN
+        levels.append(LevelSummary(
+            setpoint_raw=u, n=len(ps),
+            current_mean_raw=float(np.mean([p.current_mean_raw for p in ps])),
+            encoder_mean_nm=e_mean, encoder_sd_nm=e_sd, encoder_cv_pct=e_cv,
+            sensor_mean_nm=s_mean, sensor_sd_nm=s_sd,
+            encoder_brake_mean_nm=eb_mean, encoder_brake_cv_pct=eb_cv,
+            sensor_brake_mean_nm=sb_mean, sensor_over_encoder=float(ratio),
+            min_r2=float(np.nanmin([p.r2 for p in ps]))))
+
+    friction = enc[off]
+    mean, sd, cv = _cv_pct(friction)
+    t_off = t[off]
+    trend = (float(np.polyfit(t_off, friction, 1)[0]) * float(np.ptp(t_off)) / mean * 100
+             if len(friction) > 2 and np.ptp(t_off) > 0 and mean else NAN)
+    directions = tuple(r.direction for r in records)
 
     failures, notes = [], []
-    curved = [r.index for r in results if not (r.r2_linear >= cfg.characterize_min_r2)]
+    curved = [p.index for p in pushes if not (p.r2 >= cfg.characterize_min_r2)]
     if curved:
-        failures.append(f"trial(s) {curved} not a straight decay (R2 < {cfg.characterize_min_r2}): "
-                        "friction is not constant, or the wheel was touched while coasting")
-    if len(tau) < 3:
-        failures.append(f"only {len(tau)} trial(s); repeatability needs at least 3")
+        failures.append(f"push(es) {curved} not a straight decay (R2 < {cfg.characterize_min_r2}): "
+                        "the torque is not constant, or the wheel was touched while coasting")
+    if len(friction) < 3:
+        failures.append(f"only {len(friction)} brake-off push(es); repeatability needs at least 3")
     elif not (cv <= cfg.characterize_max_cv_pct):
-        failures.append(f"trials disagree: CV {cv:.1f}% > {cfg.characterize_max_cv_pct}% "
+        failures.append(f"brake-off pushes disagree: CV {cv:.1f}% > {cfg.characterize_max_cv_pct}% "
                         "(something is rubbing intermittently, or the pushes were inconsistent)")
+    for lv in levels:
+        if lv.setpoint_raw and lv.n >= 2 and not (lv.encoder_brake_cv_pct
+                                                  <= cfg.characterize_brake_max_cv_pct):
+            failures.append(f"setpoint {lv.setpoint_raw}: brake torque CV "
+                            f"{lv.encoder_brake_cv_pct:.1f}% > {cfg.characterize_brake_max_cv_pct}% "
+                            "(the brake is not repeating; try --condition)")
     if expected_range_nm is not None:
         lo, hi = expected_range_nm
         if not lo <= mean <= hi:
@@ -114,16 +239,20 @@ def characterize(results: list[TrialResult], inertia_kg_m2: float, cfg: Config, 
         notes.append("no expected friction band set (--expect-mnm), so this says the "
                      "measurement is sound, not that the wheel is like the others")
     if abs(trend) > cfg.characterize_warn_trend_pct:
-        notes.append(f"friction {'rose' if trend > 0 else 'fell'} {abs(trend):.1f}% across the run; "
-                     "if that repeats, the bearing is still settling or warming")
+        notes.append(f"brake-off friction {'rose' if trend > 0 else 'fell'} {abs(trend):.1f}% "
+                     "across the sequence; if that repeats, the bearing is settling or warming, "
+                     "or the brake leaves drag after high current (F9)")
     if len({d for d in directions if d}) > 1:
         notes.append("pushes went both ways; push the same way every time (assumption A5)")
+    if not np.isfinite(delta).any():
+        notes.append("no torque sensor: torques from the encoder only")
     return Characterization(
-        label=label, inertia_kg_m2=inertia_kg_m2, n_trials=len(tau),
-        friction_nm=tuple(float(x) for x in tau), friction_mean_nm=mean, friction_sd_nm=sd,
-        friction_cv_pct=cv, trend_pct=trend, min_r2=min_r2, directions=directions,
-        expected_range_nm=expected_range_nm, valid=not failures,
-        failures=tuple(failures), notes=tuple(notes))
+        label=label, inertia_kg_m2=inertia_kg_m2, k_nm_per_count=k_nm_per_count,
+        n_pushes=len(pushes), friction_nm=tuple(float(x) for x in friction),
+        friction_mean_nm=mean, friction_sd_nm=sd, friction_cv_pct=cv, trend_pct=trend,
+        min_r2=float(np.nanmin([p.r2 for p in pushes])), directions=directions,
+        expected_range_nm=expected_range_nm, levels=tuple(levels), pushes=tuple(pushes),
+        valid=not failures, failures=tuple(failures), notes=tuple(notes))
 
 
 def summarize(results: list[TrialResult]) -> dict[str, float]:

@@ -1,3 +1,4 @@
+import time
 from dataclasses import replace
 
 import numpy as np
@@ -11,7 +12,6 @@ from frictest.calibration import (
     fit_torque_calibration,
     friction_torque_nm,
     inertia_kg_m2,
-    max_safe_mass_kg,
     torque_from_mass,
 )
 from frictest.config import Config
@@ -29,11 +29,6 @@ def test_torque_from_mass_uses_radius_not_wheel_mass():
     # Scaling the radius scales the torque; the wheel's own mass never enters.
     assert torque_from_mass(0.020, Config(load_radius_m=0.1576)) == pytest.approx(
         2 * torque_from_mass(0.020, cfg))
-
-
-def test_max_safe_mass_matches_the_documented_limit():
-    cfg = Config(torque_full_scale_nm=0.0706, load_radius_m=0.0788, torque_safety_fraction_fs=1.0)
-    assert max_safe_mass_kg(cfg) == pytest.approx(0.091, abs=0.002)   # ~91 g, docs section 7
 
 
 # --------------------------------------------------------------------- torque sensor fit
@@ -283,21 +278,26 @@ def test_setpoint_for_torque_inverts_the_curve():
         assert u is not None
         assert float(cal.torque_at(u)) == pytest.approx(wanted, abs=0.002)
 
-def test_setpoint_for_torque_refuses_to_overload_the_sensor():
-    """The brake can deliver more torque than the sensor survives.
-
-    A reachable setpoint is not the same as a safe one, so asking for a torque above the
-    sensor's safety limit must raise rather than quietly hand back a destructive setpoint.
-    """
+def test_setpoint_for_torque_refuses_a_setpoint_above_the_safe_current():
+    """The hardware clamps to the safe current, so a torque needing more must raise, not be
+    quietly handed a setpoint that would deliver less than asked."""
     from frictest.calibration import OZ_IN_NM
-    cfg = Config()
+    cfg = replace(Config(), brake_safe_current_fraction=0.35)  # limit ~14,500, inside the curve
     cal = fit_brake_calibration(_datasheet_curve_points(), cfg)
-    assert cal.safe_torque_limit_nm == pytest.approx(0.7 * cfg.torque_full_scale_nm)
-    # 7 oz-in sits just under the limit and resolves to a setpoint.
-    assert cal.setpoint_for_torque(6.5 * OZ_IN_NM) is not None
-    # 8 oz-in is within the brake's range but past the sensor's: it must refuse.
-    with pytest.raises(ValueError, match="sensor cannot survive"):
-        cal.setpoint_for_torque(8 * OZ_IN_NM)
+    assert cal.max_setpoint_raw == cfg.brake_max_setpoint_raw < 20000
+    assert cal.setpoint_for_torque(2 * OZ_IN_NM) is not None
+    with pytest.raises(ValueError, match="safe-current limit"):
+        cal.setpoint_for_torque(15 * OZ_IN_NM)
+
+
+def test_the_setpoint_ceiling_is_the_safe_fraction_of_rated_current():
+    cfg = Config()
+    assert cfg.brake_max_setpoint_raw == int(
+        cfg.brake_rated_setpoint_raw * cfg.brake_safe_current_fraction)
+    assert cfg.brake_max_setpoint_raw < cfg.brake_rated_setpoint_raw
+    # the routine setpoints all sit under it, so the clamp never silently changes them
+    assert cfg.cal_hold_setpoint_raw <= cfg.brake_max_setpoint_raw
+    assert max(cfg.brake_setpoints_raw) <= cfg.brake_max_setpoint_raw
 
 
 def test_slip_power_above_the_brake_rating_is_flagged():
@@ -352,16 +352,74 @@ def test_harp_set_brake_requires_opt_in():
         dev.set_brake(1000)
 
 
+def test_harp_interlock_latch_is_any_nonzero_value():
+    """The firmware sets the latch to exactly 1; device.yml's "greater than 1" never matched."""
+    mod = __import__("frictest.hardware.harp_treadmill", fromlist=["HarpTreadmill"])
+    dev = object.__new__(mod.HarpTreadmill)
+    for state, tripped in ((0, False), (1, True), (2, True)):
+        dev._read = lambda _reg, s=state: s
+        assert dev.torque_limit_tripped() is tripped
+
+
 def test_harp_set_brake_clamps_to_the_configured_ceiling():
     mod = __import__("frictest.hardware.harp_treadmill", fromlist=["HarpTreadmill"])
     dev = object.__new__(mod.HarpTreadmill)
     dev.brake_capable = True
-    dev._cfg = Config(brake_max_setpoint_raw=24000)
+    dev._cfg = Config(brake_ramp_s=0.0)
     written = []
     dev._dev = type("D", (), {"write": lambda self, reg, val: written.append(val)})()
     dev.set_brake(60000)
     dev.set_brake(-5)
-    assert written == [24000, 0]
+    assert written == [Config().brake_max_setpoint_raw, 0]
+
+
+def test_ramp_brake_spreads_an_increase_over_the_ramp_time():
+    from frictest.hardware.base import ramp_brake
+    written, steps = [], []
+    t0 = time.perf_counter()
+    ramp_brake(written.append, 1000, 11000, 0.1, 0.01, on_step=lambda: steps.append(1))
+    elapsed = time.perf_counter() - t0
+    assert written == sorted(written) and len(written) == 10 and written[-1] == 11000
+    assert written[0] > 1000                       # never a step back to 0 first
+    assert len(steps) == 9                         # checked between every pair of writes
+    assert 0.08 <= elapsed <= 0.5
+
+
+def test_ramp_brake_releases_at_once():
+    from frictest.hardware.base import ramp_brake
+    written = []
+    ramp_brake(written.append, 20000, 0, 2.0, 0.02)
+    assert written == [0]
+
+
+def test_a_failed_check_during_the_ramp_releases_the_brake():
+    from frictest.hardware.base import ramp_brake
+    written = []
+
+    def trip():
+        if len(written) >= 3:
+            raise RuntimeError("overload")
+
+    with pytest.raises(RuntimeError, match="overload"):
+        ramp_brake(written.append, 0, 20000, 1.0, 0.01, on_step=trip)
+    assert len(written) == 4 and written[-1] == 0
+
+
+def test_harp_ramps_from_the_last_accepted_setpoint():
+    mod = __import__("frictest.hardware.harp_treadmill", fromlist=["HarpTreadmill"])
+    dev = object.__new__(mod.HarpTreadmill)
+    dev.brake_capable = True
+    dev._cfg = Config(brake_ramp_s=0.05, brake_ramp_step_s=0.01)
+    written = []
+    dev._dev = type("D", (), {"write": lambda self, reg, val: written.append(val)})()
+    dev.set_brake(10000)
+    assert written[-1] == 10000 and len(written) == 5
+    written.clear()
+    dev.set_brake(20000)
+    assert written[0] > 10000 and written[-1] == 20000
+    written.clear()
+    dev.set_brake(0)
+    assert written == [0]
 
 
 def test_simulated_wheel_reports_midscale_at_rest():
@@ -510,26 +568,6 @@ def test_comparison_flags_methods_that_disagree_on_the_curve_shape():
     assert any("disagree on the curve shape" in f for f in cmp_.failures)
 
 
-def test_safe_torque_limit_is_derated_by_assembly_prestress():
-    cfg = Config()
-    full = cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs
-    assert calibration.safe_torque_limit_nm(cfg) == pytest.approx(full)
-    assert calibration.safe_torque_limit_nm(cfg, 0.01) == pytest.approx(full - 0.01)
-    # sign of the offset must not matter, and the ceiling never goes negative
-    assert calibration.safe_torque_limit_nm(cfg, -0.01) == pytest.approx(full - 0.01)
-    assert calibration.safe_torque_limit_nm(cfg, 10.0) == 0.0
-
-
-def test_zero_offset_to_nm_converts_counts_away_from_midscale():
-    cfg = Config()
-    k = 1.0e-4
-    assert calibration.zero_offset_to_nm(cfg, None, k) == 0.0
-    assert calibration.zero_offset_to_nm(cfg, cfg.torque_zero_count, k) == pytest.approx(0.0)
-    # the real rig's 2340 counts, 292 off midscale
-    assert calibration.zero_offset_to_nm(cfg, 2340.0, k) == pytest.approx(292 * k)
-    assert calibration.zero_offset_to_nm(cfg, 2048 - 292, k) == pytest.approx(292 * k)
-
-
 # ---------------------------------------------------- interleaved baseline / speed window
 
 def _spin(u, t, slope, ascending=True, speed=1.5):
@@ -583,28 +621,6 @@ def test_spindown_order_interleaves_baselines():
     assert worst <= cfg.spindown_baseline_every
     assert sum(1 for u, _ in order if u == 0) >= 3      # start, middle, end
     assert [u for u, _ in order if u != 0] == [4000, 8000, 12000, 8000, 4000]
-
-
-def test_max_safe_mass_is_derated_by_prestress():
-    cfg = Config()
-    plain = calibration.max_safe_mass_kg(cfg)
-    assert plain * 1000 == pytest.approx(73.1, abs=0.5)
-    # the real rig on 2026-12-01: zero 2361 counts, k measured with masses at 4.73e-5 N*m/count
-    pre = calibration.zero_offset_to_nm(cfg, 2361.4, -4.73e-5)
-    assert pre * 1e3 == pytest.approx(14.8, abs=0.1)
-    derated = calibration.max_safe_mass_kg(cfg, pre)
-    assert derated < plain
-    assert derated * 1000 == pytest.approx(53.9, abs=1)
-    # every configured mass fits; what limits them now is the brake's hold, not the sensor
-    assert max(cfg.cal_masses_kg) < derated
-    # sign must not matter, and it never goes negative
-    assert calibration.max_safe_mass_kg(cfg, -pre) == pytest.approx(derated)
-    assert calibration.max_safe_mass_kg(cfg, 10.0) == 0.0
-
-
-def test_max_safe_mass_unchanged_when_the_mount_is_clean():
-    cfg = Config()
-    assert calibration.max_safe_mass_kg(cfg, 0.0) == calibration.max_safe_mass_kg(cfg)
 
 
 # ------------------------------------------------------------------- compare-wheels

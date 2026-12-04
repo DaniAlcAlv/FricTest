@@ -32,17 +32,6 @@ def torque_from_mass(mass_kg: float, cfg: Config) -> float:
     return mass_kg * cfg.gravity_m_s2 * cfg.load_radius_m
 
 
-def max_safe_mass_kg(cfg: Config, zero_offset_nm: float = 0.0) -> float:
-    """Heaviest mass that keeps the sensor within torque_safety_fraction_fs of full scale.
-
-    `zero_offset_nm` is the assembly pre-stress, subtracted whatever its sign: whether the load
-    adds to it or opposes it depends on which side the mass hangs. If they oppose, this is merely
-    conservative; if they add, it is what keeps the mass set legal.
-    """
-    budget = cfg.torque_full_scale_nm * cfg.torque_safety_fraction_fs - abs(zero_offset_nm)
-    return max(0.0, budget) / (cfg.gravity_m_s2 * cfg.load_radius_m)
-
-
 # --------------------------------------------------------------------------- containers
 
 
@@ -133,9 +122,8 @@ class BrakeCalibration:
     linear_from_setpoint_raw: int
     linear_to_setpoint_raw: int
     max_heat_w: float                     # peak slip power; datasheet limit is 3.5 W continuous
-    # Torque beyond which commanding the brake would overload the torque sensor. The brake
-    # outranges the sensor, so this -- not the brake's own capacity -- is the binding limit.
-    safe_torque_limit_nm: float
+    # Highest setpoint the hardware will accept (brake_max_setpoint_raw, the safe coil current).
+    max_setpoint_raw: int
     n_points: int
     valid: bool
     failures: tuple[str, ...] = ()
@@ -161,21 +149,21 @@ class BrakeCalibration:
         Inverts the curve by search rather than algebraically, so it works for any degree and
         stays on the measured branch instead of picking up a spurious polynomial root.
 
-        Raises if the wanted torque would overload the torque sensor. The brake outranges the
-        sensor, so a reachable setpoint is not the same as a safe one, and this is the method
-        someone would reach for when using the brake as a torque source.
+        Raises if that setpoint is above the safe coil current: the hardware would clamp it
+        and silently deliver less than was asked for.
         """
-        if torque_nm > self.safe_torque_limit_nm:
-            raise ValueError(
-                f"{torque_nm:.4g} N*m exceeds the safe limit of {self.safe_torque_limit_nm:.4g} N*m "
-                "for this torque sensor. The brake can deliver it; the sensor cannot survive it.")
         lo = min(p.setpoint_raw for p in self.points)
         hi = max(p.setpoint_raw for p in self.points)
         grid = np.linspace(lo, hi, 2048)
         tau = self.torque_at(grid)
         if not (tau.min() <= torque_nm <= tau.max()):
             return None
-        return int(round(float(grid[int(np.argmin(np.abs(tau - torque_nm)))])))
+        u = int(round(float(grid[int(np.argmin(np.abs(tau - torque_nm)))])))
+        if u > self.max_setpoint_raw:
+            raise ValueError(
+                f"{torque_nm:.4g} N*m needs setpoint {u}, above the safe-current limit "
+                f"{self.max_setpoint_raw} (brake_safe_current_fraction of rated).")
+        return u
 
 
 @dataclass(frozen=True)
@@ -387,23 +375,7 @@ def nonlinearity_limit_pct_fs(cfg: Config, max_torque_nm: float) -> float:
 # --------------------------------------------------------------------------- brake
 
 
-def safe_torque_limit_nm(cfg: Config, zero_offset_nm: float = 0.0) -> float:
-    """Ceiling on *applied* brake torque, derated by the assembly's own static torque.
-
-    The RTS-10 is rated on the total torque crossing it, so a pre-stressed mount has already
-    spent part of the budget. Spending it twice is how you drive the sensor past its rating
-    while believing you are at 70% of it.
-    """
-    return max(0.0, cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs - abs(zero_offset_nm))
-
-
-def zero_offset_to_nm(cfg: Config, zero_raw: float | None, k_nm_per_count: float) -> float:
-    """Static torque implied by an unloaded reading away from midscale. 0 when unknown."""
-    return 0.0 if zero_raw is None else abs(zero_raw - cfg.torque_zero_count) * abs(k_nm_per_count)
-
-
-def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config,
-                          zero_offset_nm: float = 0.0) -> BrakeCalibration:
+def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config) -> BrakeCalibration:
     """Fit the driver (setpoint -> current) and the brake (current -> torque) separately.
 
     Fitting the two links apart means a torque nonlinearity is attributed to the brake
@@ -509,7 +481,7 @@ def fit_brake_calibration(points: list[BrakeCalPoint], cfg: Config,
         linear_from_setpoint_raw=linear_from,
         linear_to_setpoint_raw=linear_to,
         max_heat_w=heat,
-        safe_torque_limit_nm=safe_torque_limit_nm(cfg, zero_offset_nm),
+        max_setpoint_raw=cfg.brake_max_setpoint_raw,
         n_points=int(linear.sum()),
         valid=not failures,
         failures=tuple(failures),
@@ -698,52 +670,6 @@ def spindown_to_brake_points(spins: list[SpindownPoint],
             torque_speed_slope_nm_per_rev_s=float(slope_nm_per_rev_s),
             speed_span_rev_s=s.speed_span_rev_s))
     return out
-
-
-@dataclass(frozen=True)
-class BrakeCheck:
-    """Routine verification: does the brake still produce the torque its calibration says?"""
-    setpoints: tuple[int, ...]
-    measured_nm: tuple[float, ...]
-    expected_nm: tuple[float, ...]
-    deviation_pct: tuple[float, ...]
-    tol_pct: float
-    valid: bool
-    failures: tuple[str, ...] = ()
-
-
-def check_brake(spins: list[SpindownPoint], inertia_kg_m2: float, saved: dict | None,
-                cfg: Config) -> BrakeCheck:
-    """Compare a few coast-downs with the saved spin-down brake calibration.
-
-    `saved` is the calibration as stored (`brake_spindown_calibration.json`). Expected torque is
-    taken through the saved driver model from the SETPOINT, because a setpoint is what an
-    experiment commands: a drifting driver is as much a fault as a drifting brake.
-    """
-    tol = cfg.brake_check_tol_pct
-    if saved is None or not saved.get("valid", False):
-        why = ("no brake calibration found" if saved is None
-               else "the saved brake calibration failed its own checks")
-        return BrakeCheck((), (), (), (), tol, False,
-                          (f"{why}; run `frictest calibrate-brake --method spindown` on this "
-                           "rig first",))
-    by: dict[int, list[float]] = {}
-    for p in spindown_to_brake_points(spins, inertia_kg_m2):
-        if p.setpoint_raw:
-            by.setdefault(p.setpoint_raw, []).append(p.torque_nm)
-    sps = sorted(by)
-    measured = [float(np.mean(by[u])) for u in sps]
-    expected = [float(np.polyval(saved["curve_coeffs"],
-                                 saved["current_per_setpoint"] * u + saved["current_offset_raw"]))
-                for u in sps]
-    dev = [100 * (m / e - 1) if e > 0 else NAN for m, e in zip(measured, expected)]
-    failures = [f"setpoint {u}: {m * 1e3:.2f} mN*m measured, {e * 1e3:.2f} calibrated "
-                f"({d:+.1f}%, tolerance +/-{tol:g}%)"
-                for u, m, e, d in zip(sps, measured, expected, dev) if not abs(d) <= tol]
-    if not sps:
-        failures.append("no braked coast-down was recorded")
-    return BrakeCheck(tuple(sps), tuple(measured), tuple(expected), tuple(dev), tol,
-                      not failures, tuple(failures))
 
 
 def compare_brake_methods(static_points: list[BrakeCalPoint],

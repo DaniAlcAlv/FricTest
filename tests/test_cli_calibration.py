@@ -10,7 +10,7 @@ import pytest
 matplotlib.use("Agg")      # the calibration saves its plot; no display in a test run
 
 from frictest import calibration
-from frictest.cli import _brake_guard, _load_torque_cal, run_torque_calibration
+from frictest.cli import _load_torque_cal, run_torque_calibration
 from frictest.config import Config
 from frictest.hardware import SimulatedWheel
 from frictest.storage import CsvStore
@@ -85,25 +85,25 @@ def test_a_mass_the_brake_cannot_hold_stops_the_climb(tmp_path):
     assert cal.r2 > 0.999                          # the held points still calibrate
 
 
-def test_the_prestress_ceiling_stops_the_climb_but_keeps_the_points(tmp_path):
-    """Hitting the derated ceiling used to SystemExit and throw every point away."""
+def test_a_mass_that_leaves_the_safe_interval_releases_the_brake_and_stops(tmp_path):
+    """No mass ceiling is computed up front: the live interval is the limit."""
     cfg = Config(cal_masses_kg=(0.005, 0.010, 0.020, 0.035), **FAST)
     hung = []
+    # A pre-stressed mount reading 3000 unloaded: 35 g adds ~780 counts and crosses 3500.
+    wheel = SimulatedWheel(brake_k_b_nm_per_count=7.6e-6, brake_drag_nm=0.002,
+                           torque_zero_count=3000.0)
 
-    def prompt_for(wheel):
-        def prompt(m):
-            hung.append(m)
-            wheel.apply_static_load(calibration.torque_from_mass(m, cfg))
-        return prompt
+    def prompt(m):
+        hung.append(m)
+        wheel.apply_static_load(calibration.torque_from_mass(m, cfg))
 
-    wheel = _wheel()
     store = CsvStore(tmp_path)
-    with wheel:
-        # ~31 mN*m of pre-stress at the simulator's scale: the ceiling drops to ~33 g
-        cal = run_torque_calibration(cfg, wheel, store, prompt_for(wheel), show_plot=False,
-                                     zero_raw=2948.0)
-    assert 0.035 not in hung
-    assert cal.r2 > 0.999 and (store.dir / "torque_calibration.json").exists()
+    with wheel, pytest.raises(SystemExit, match="Torque calibration stopped"):
+        run_torque_calibration(cfg, wheel, store, prompt, show_plot=False, zero_raw=3000.0)
+    assert hung[-1] == 0.035                       # it stopped on the mass that crossed
+    assert wheel._setpoint == 0                    # and released the brake
+    assert (store.dir / "torque_calibration_points.csv").exists()
+    assert not (store.dir / "torque_calibration.json").exists()
 
 
 def test_the_interlock_aborts_the_sweep_and_resets_the_latch():
@@ -130,17 +130,6 @@ def test_the_interlock_aborts_the_sweep_and_resets_the_latch():
     assert board.cleared
 
 
-def test_guard_is_centred_on_the_true_zero_not_r0():
-    """Pre-stress counts with its sign: the band does not move with the fitted r0."""
-    cfg = Config()
-    a = _brake_guard(cfg, {"k_nm_per_count": -4.33e-5, "offset_count": 2367.5})
-    b = _brake_guard(cfg, {"k_nm_per_count": -4.33e-5, "offset_count": 2000.0})
-    assert a == b
-    half = cfg.torque_full_scale_nm * cfg.brake_safety_fraction_fs / 4.33e-5
-    assert a == pytest.approx((2048 - half, 2048 + half))
-    assert _brake_guard(cfg, None) is None
-
-
 def test_an_invalid_torque_calibration_is_not_used(tmp_path, capsys):
     (tmp_path / "torque_calibration.json").write_text(json.dumps(
         {"k_nm_per_count": -3.06e-5, "offset_count": 2558.3, "valid": False,
@@ -150,19 +139,6 @@ def test_an_invalid_torque_calibration_is_not_used(tmp_path, capsys):
     (tmp_path / "torque_calibration.json").write_text(json.dumps(
         {"k_nm_per_count": -4.33e-5, "offset_count": 2367.5, "valid": True, "failures": []}))
     assert _load_torque_cal(tmp_path)["k_nm_per_count"] == -4.33e-5
-
-
-def test_a_near_miss_calibration_arms_the_guard_but_measures_nothing(tmp_path):
-    """The 2nd 2026-12-01 run: R2 0.996, failed on 1.9% nonlinearity. Good enough for a +/-70%
-    band, not for converting counts; a floor-landed R2 0.31 fit is good for neither."""
-    cfg = Config()
-    near = {"k_nm_per_count": -4.30e-5, "offset_count": 2384.2, "valid": False, "r2": 0.99589,
-            "failures": ["nonlinearity 1.88% FS > 1.0%"]}
-    (tmp_path / "torque_calibration.json").write_text(json.dumps(near))
-    assert _load_torque_cal(tmp_path) is None
-    assert _load_torque_cal(tmp_path, cfg, for_guard=True)["r2"] == pytest.approx(0.99589)
-    (tmp_path / "torque_calibration.json").write_text(json.dumps({**near, "r2": 0.30683}))
-    assert _load_torque_cal(tmp_path, cfg, for_guard=True) is None
 
 
 def test_nonlinearity_failure_names_the_load_that_is_off():
@@ -198,3 +174,85 @@ def test_the_second_2026_12_01_calibration_is_accepted():
     # ...and tightening the tolerance (weighed masses) would fail the same data
     tight = calibration.fit_torque_calibration(pts, Config(cal_mass_tolerance_frac=0.03))
     assert not tight.valid
+
+
+# ----------------------------------------------------------------- compare-wheels: the swap
+
+
+def test_a_wheel_swap_waits_for_the_unplugged_sensor_to_come_back(capsys):
+    """The rim is changed with the wheel unplugged: ~0 counts must not abort the run."""
+    from frictest.cli import _swap_wheel
+    wheel = SimulatedWheel(torque_noise_counts=1.5, torque_zero_count=1.0)   # unplugged
+    prompts = []
+
+    def prompt(msg):
+        prompts.append(msg)
+        if len(prompts) == 2:                  # the second Enter: plugged back in
+            wheel.torque_zero_count = 2048.0
+
+    tripped = iter([True])
+    wheel.torque_limit_tripped = lambda: next(tripped, False)
+    cleared = []
+    wheel.clear_torque_limit = lambda: cleared.append(1)
+    with wheel:
+        wheel.set_brake(8000)
+        _swap_wheel(wheel, Config(), prompt, "mount wheel B")
+    assert len(prompts) == 2 and "plugged back in" in prompts[1]
+    assert wheel._setpoint == 0                # brake off for the swap
+    assert cleared == [1]                      # the latch the unplugged sensor caused is cleared
+    assert "Torque sensor back" in capsys.readouterr().out
+
+
+def test_a_brake_that_draws_no_current_stops_the_sweep():
+    """2026-12-02: setpoint 8000 drew 2.4 counts, the same as brake-off, and nothing noticed."""
+    from frictest.acquisition import AcquisitionError
+    from frictest.cli import _check_brake_drawing
+    dead = SimulatedWheel(brake_current_per_setpoint=0.0003)    # ~2.4 counts at 8000
+    with dead:
+        dead.set_brake(8000)
+        with pytest.raises(AcquisitionError, match="not being driven"):
+            _check_brake_drawing(dead, Config(), 8000)
+    live = SimulatedWheel()
+    with live:
+        live.set_brake(8000)
+        _check_brake_drawing(live, Config(), 8000)
+        _check_brake_drawing(live, Config(), 0)
+
+
+# ------------------------------------------------- brake conditioning and the patient push wait
+
+
+def test_waiting_for_a_push_reminds_instead_of_giving_up(capsys):
+    import threading
+    from frictest.acquisition import _PacedReader, _wait_for_push
+    cfg = Config(push_reminder_s=0.1, sample_period_s=0.002)
+    wheel = SimulatedWheel(coulomb=0.5, viscous=0.0)
+    threading.Timer(0.35, wheel.push, args=(2.0,)).start()       # a slow operator
+    _wait_for_push(_PacedReader(wheel, cfg.sample_period_s), cfg)
+    assert "Still waiting" in capsys.readouterr().out
+
+
+def test_conditioning_runs_the_sweep_up_and_back_and_ends_released():
+    import threading
+    from frictest.cli import condition_brake
+    cfg = Config(brake_setpoints_raw=(0, 4000, 8000), brake_cooldown_s=0.0, brake_settle_s=0.0,
+                 stop_hold_s=0.2, sample_period_s=0.002)
+    wheel = SimulatedWheel(brake_k_b_nm_per_count=7.6e-6, brake_drag_nm=0.002)
+    targets = []
+    set_brake = wheel.set_brake
+
+    def record(u, on_step=None):
+        targets.append(u)
+        set_brake(u, on_step)
+    wheel.set_brake = record
+    with wheel:
+        condition_brake(cfg, wheel, on_ready=lambda: threading.Timer(0.05, wheel.push).start())
+    assert [u for u in targets if u] == [4000, 8000, 4000]
+    assert wheel._setpoint == 0
+
+
+def test_conditioning_can_be_turned_off():
+    from frictest.cli import condition_brake
+    wheel = SimulatedWheel()
+    wheel.set_brake = lambda *a, **k: pytest.fail("the brake was driven")
+    condition_brake(Config(brake_conditioning=False), wheel)
