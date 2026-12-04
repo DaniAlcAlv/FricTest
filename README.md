@@ -16,7 +16,8 @@ So the routine measurement needs only the encoder and the wheel's CAD inertia: n
 calibration. The tool beeps, you push, it records until the wheel stops, fits the decay from the
 speed peak on, and repeats. `frictest characterize` takes a series of such pushes, brake-off and
 braked, and turns each into a torque twice: from the encoder slope and `J`, and from the torque
-sensor with the datasheet's nominal `k`. It ends with a PASS/FAIL verdict.
+sensor with a nominal `k` (the RTS-10 certificate average, 1.36 mV/V, through a gain chain of
+256). It ends with a PASS/FAIL verdict.
 
 The rig also has a reaction torque sensor (RTS-10) and a magnetic particle brake (Placid B1). The
 sensor is used to validate the method and to calibrate the brake, for rigs that use the brake as
@@ -24,13 +25,13 @@ an experimental load.
 
 ### What has been proved, and what has not
 
-Two test batteries on the real rig (2026-12-01) checked every assumption. In short:
+Test runs on the real rig from 2026-11-30 to 2026-12-03 checked every assumption. In short:
 
 | | |
 | --- | --- |
-| **Confirmed** | Friction is constant (decays straight, R² 0.988–0.998, independent of launch speed); the measurement repeats (CV 2.6–3.6 %, two runs within 2.8 %); the CAD `J` agrees with a mass calibration to ~10 %; brake torque is speed-independent; the brake driver is linear |
-| **Found wrong, fixed** | The push leaked into braked fits; the brake-off baseline drifted; the overload guard was one-sided; a mass on the floor was fitted as a valid point; 50 g exceeds the brake's hold |
-| **Open** | Whether the sensor sees all of the friction: its share is 55–122 % depending on which reading is taken as zero (so friction is taken from the encoder); `k` is known only to ±5 % (the masses); rotation direction has never been varied; the mouse's own load is argued small, not measured |
+| **Confirmed** | Friction is constant (decays straight, R² 0.988–0.998, independent of launch speed); the measurement repeats (CV 2.6–3.6 %, two runs within 2.8 %); the CAD `J` agrees with the rig's own dynamics to a few % (1.004× CAD on 2026-12-03, two wheels within 1.9 %); `k` ≈ 4.73 × 10⁻⁵ from the encoder twice and the sensor certificate; brake torque is speed-independent; the brake driver is linear |
+| **Found wrong, fixed** | The push leaked into braked fits; the brake-off baseline drifted; the overload guard was one-sided; a mass on the floor was fitted as a valid point; 50 g exceeds the brake's hold; a rested brake reads low (F9); a setpoint can be accepted while the coil draws no current (F10) |
+| **Open** | Why the sensor sees only 64–70 % of the friction (A1; so friction is taken from the encoder); the "35 g" mass is 12–14 % heavy (A10); rotation direction has never been varied; the mouse's own load is argued small, not measured |
 
 The full list is [docs/calibration.md](docs/calibration.md) §8: each assumption with the
 measurement that would falsify it, each finding with how the procedures account for it, and which
@@ -114,6 +115,7 @@ torques, sensor ÷ encoder, the CV and the worst R².
 - a decay that is not straight (`characterize_min_r2`);
 - brake-off pushes that disagree (`characterize_max_cv_pct`, 5 %);
 - brake-only torques that disagree at a setpoint (`characterize_brake_max_cv_pct`, 10 %);
+- fewer than 3 brake-off pushes;
 - friction outside `--expect-mnm`.
 
 The sensor never fails it. Drift across the run and mixed push directions are reported, not
@@ -169,7 +171,7 @@ every assumption behind these are in [docs/calibration.md](docs/calibration.md) 
 before hanging any mass.**
 
 ```powershell
-frictest calibrate-torque --radius-mm 78.8   # 5-50 g; stops early if the mount's pre-stress needs it
+frictest calibrate-torque --radius-mm 78.8   # 10, 20, 35 g; --masses-g for others
 frictest calibrate-brake                 # needs a torque calibration first
 frictest calibrate-torque --simulate          # dry run, no hardware
 ```
@@ -186,7 +188,7 @@ The firmware `EnableTorqueLimit` interlock is kept on. `check`, every calibratio
 `brake_safe_current_fraction` (60 %) of the B1's rated current (setpoint ≈ 41,500, from the
 driver board's design), i.e. 24,900. That clamp protects the brake, not the sensor, which relies on
 the interval and on the firmware interlock (100–3995 counts). Every setpoint increase is ramped
-over `brake_ramp_s` (2 s), with the torque checked between steps; releases are immediate. The
+over `brake_ramp_s` (0.5 s), with the torque checked between steps; releases are immediate. The
 brake is released on exit, including on error.
 
 Every calibration begins by measuring the unloaded reading. Beyond
@@ -195,10 +197,11 @@ reassembled. The safe interval is in absolute counts, so it already counts that 
 *with its sign*. The offset does not bias the brake measurements themselves: those are
 differences, so a constant pedestal cancels.
 
-> Converting counts to N·m needs the amplifier gain, which only `calibrate-torque` can supply.
-> `torque_zero_count` (2048) fixes the *zero*, not the scale — see
-> [docs/calibration.md](docs/calibration.md) §1. Without that calibration the abort threshold
-> cannot be expressed in N·m and the sweep runs unguarded; it says so at the top of the run.
+> Converting counts to N·m needs the amplifier gain. A measured `k` comes only from
+> `calibrate-torque`; `characterize` uses the nominal `k` (±5 % per sensor). `torque_zero_count`
+> (2048) fixes the *zero*, not the scale — see [docs/calibration.md](docs/calibration.md) §1. The
+> overload guard is in counts, so it works without any calibration; only its N·m equivalent is
+> unknown.
 
 **The torque sensor is a *reaction* sensor in the brake's ground path.** A hanging mass only loads
 it while the brake holds the wheel, so `calibrate-torque` energises the brake and rejects any point
@@ -275,7 +278,8 @@ result says *which* wheels were compared, and they let the run sanity-check the 
 the second wheel is a different diameter; it too is only used for that check.
 
 Everything physical this project reports depends on the wheel's moment of inertia `J`, which
-comes from CAD and has so far been checked only to ~10 % (against the mass calibration). Fit a
+comes from CAD. The rig has checked it to a few % (1.004× CAD on 2026-12-03, and this two-wheel
+comparison within 1.9 %). Fit a
 second wheel of known — and
 preferably quite different — `J`, and the rig measures the ratio for itself. With the brake
 torque the same for both wheels:
@@ -342,14 +346,16 @@ implementing `Store`; add metrics in `analysis.py` only.
 - [ ] Improved data visualization
 - [ ] Database storage (backend to be defined; implement `Store`)
 - [x] Validate on the real board: two full test batteries, 2026-12-01; thresholds retuned to them
-- [ ] Confirm the push-phase fix on the rig: `calibrate-brake --method spindown`, and check that
-      spin-down and sensor now agree across all setpoints (finding F6)
+- [x] Confirm the push-phase fix on the rig: on 2026-12-03 spin-down ÷ static was 0.99–1.07 at
+      setpoints 4000–16000, where it used to fall to 0.65 (finding F6)
 - [x] First real torque calibration (2026-12-01): `k ≈ 4.73e-5 N·m/count` from 5–20 g, reproduced
-      to 1.3 % in two runs. 50 g exceeded the brake's 38 mN·m hold at 20000 and slipped. The hold is now 24000
-      (≈ 54–57 mN·m on the test rig, extrapolated), so the masses are 5–50 g again; not yet run
+      to 1.3 % in two runs. 50 g exceeded the brake's 38 mN·m hold at 20000 and slipped. The hold
+      is now 24000; it held 35 g on 2026-12-03. 50 g can be added again with `--masses-g` (the
+      default is 10–35 g); not yet run
 - [ ] Optional, for better than ±5 % on `k`: weigh every calibration load as hung (hanger and
       string included), pass the measured values to `--masses-g`, and lower
-      `cal_mass_tolerance_frac` to match. The "35 g" load acted like 36.7–39.5 g
+      `cal_mass_tolerance_frac` to match. The "35 g" load acted like 36.7–39.5 g (12-01) and
+      39.2–40.0 g (12-03)
 - [ ] Settle why the sensor misses part of the friction (docs/calibration.md assumption A1). On
       2026-12-02 it saw 64 % (0.83 of 1.30 mN·m), a constant ≈ 0.5 mN·m shortfall, while brake
       torque matched the encoder within ±4 % (§6). Run five trials pushing one way and five the
@@ -382,8 +388,9 @@ implementing `Store`; add metrics in `analysis.py` only.
       ceiling")
 - [ ] Measure the coil current at one setpoint to confirm `brake_rated_setpoint_raw` (41,500)
       and that the fitted brake is the 12 V B1
-- [x] Report friction in N·m: `frictest characterize` (from the CAD `J`)
+- [x] Report friction in N·m: `frictest characterize` (encoder with the CAD `J`, and the sensor
+      with the nominal `k`)
 - [ ] Set `characterize_friction_range_mnm` from a few good wheels of each type
 - [x] Run `compare-wheels` against a second wheel: on 2026-12-02 J_B/J_A came out 1.1255 against
       CAD 1.1468 (−1.9 %, within the 3 % limit), so the two CAD models agree to ~2 %
-      (docs/calibration.md §6). The absolute `J` still rests on CAD and the mass anchor (~10 %)
+      (docs/calibration.md §6). The absolute `J` came out 1.004× CAD on 2026-12-03 (§5)

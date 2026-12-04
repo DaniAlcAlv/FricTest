@@ -68,7 +68,8 @@ class Config:
     live_display: bool = True
     torque_safe_overload_fs: float = 1.5     # datasheet "Safe Overload: 150% of R.O." -- destruction above
     # The heaviest mass is set by what the brake can HOLD at cal_hold_setpoint_raw, not by the
-    # sensor (docs/calibration.md section 7, "Mass limits"). 50 g covers the whole brake sweep.
+    # sensor (docs/calibration.md section 7, "Mass limits"). 50 g would cover the whole brake
+    # sweep; the default stops at 35 g until the 24000 hold is tested with 50 g.
     cal_masses_kg: tuple[float, ...] = (0.010, 0.020, 0.035)
     cal_settle_s: float = 1.5            # wait after changing the load before averaging
     cal_average_s: float = 2.0           # averaging window per point
@@ -113,7 +114,7 @@ class Config:
     # Every increase of the setpoint is ramped over this time, never stepped (hardware/base.py,
     # ramp_brake). Releases are immediate. 0 disables the ramp.
     brake_ramp_s: float = 0.5
-    brake_ramp_step_s: float = 0.02      # one setpoint write per step: ~100 writes per ramp
+    brake_ramp_step_s: float = 0.02      # one setpoint write per step: ~25 writes per ramp
     # A driven brake must draw at least this many current counts per setpoint count, or the sweep
     # stops. The board gives ~0.0623 (measured 2026-12-01); a third of that leaves wide margin.
     brake_min_current_per_setpoint: float = 0.02

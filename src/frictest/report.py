@@ -178,7 +178,7 @@ def print_characterization(ch, mass_k: float | None = None) -> bool:
           f"mN*m  (encoder, CV {ch.friction_cv_pct:.1f}%, {len(ch.friction_nm)} brake-off pushes)")
     print(f"  per push (mN*m):     {', '.join(f'{x * 1e3:.3f}' for x in ch.friction_nm)}")
     print(f"Wheel inertia J:       {ch.inertia_kg_m2:.5g} kg*m^2 (sets the encoder scale)")
-    print(f"Sensor scale k:        {ch.k_nm_per_count:.4g} N*m/count (nominal, from the datasheet)")
+    print(f"Sensor scale k:        {ch.k_nm_per_count:.4g} N*m/count (nominal: RTS-10 certificate average)")
     if mass_k is not None:
         print(f"  mass calibration:    {mass_k:.4g} N*m/count on this rig (not used; "
               f"nominal / mass = {ch.k_nm_per_count / mass_k:.3f})")
