@@ -163,6 +163,7 @@ def record_characterization(cfg, log: SampleLog, seq, on_ready=None, guard=None,
             if on_ready:
                 on_ready()
             r = record_spindown(log, cfg, guard=guard)
+            log.relabel(r.fit_t_start, r.fit_t_end, "coast")   # the samples behind the fit
             _check_interlock(log)
             tail, tail_sd = (stopped_tail(r.trace, cfg.characterize_tail_skip_s)
                              if r.trace is not None else (float("nan"), float("nan")))
@@ -219,7 +220,7 @@ def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -
         return False
 
     store.save_config(cfg)
-    store.save_session(_session_meta(sensor))
+    store.save_session({**_session_meta(sensor), "label": a.label})
     setpoints = tuple(u for u in a.setpoints if u > 0)
     seq = characterize_order(a.brake_off_pushes, setpoints, a.repeats)
     guard = cfg.torque_safe_interval if sensor.has_torque else None
@@ -859,7 +860,7 @@ def _main(argv=None):
             if not a.simulate:
                 print(f"Board on {sensor.port}")
             on_ready = (lambda: threading.Timer(0.3, sensor.push).start()) if a.simulate else None
-            ok = run_characterization(cfg, sensor, CsvStore(cfg.output_dir), a,
+            ok = run_characterization(cfg, sensor, CsvStore(cfg.output_dir, tag=a.label), a,
                                       show_plot=show_plot, on_ready=on_ready)
         raise SystemExit(0 if ok else 1)
 

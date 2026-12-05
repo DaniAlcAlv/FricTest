@@ -128,15 +128,18 @@ The sensor never fails it. Drift across the run and mixed push directions are re
 failed. Set `--expect-mnm` (or `characterize_friction_range_mnm`) once from a few good wheels of
 a type. Without it, PASS means the measurement is sound, not that the wheel is like the others.
 
-**Output** in the session folder:
+**Output** in the session folder, named `<date>_<time>_<label>` when `--label` is given (the
+label is also in `session.json`, `characterization.json` and both plot titles):
 - `characterization.json`: the levels, every push and the verdict;
 - `characterization_pushes.csv`: one row per push;
 - `characterization.png`: torque per push and per setpoint;
 - `characterization_trace.csv`: every sample of the run, start to end, one file. Columns: time,
-  push number (0 = conditioning), setpoint, phase (`condition`, `zero`, `ramp`, `settle`, `rest`, `wait`, `push`), encoder,
-  torque, coil current;
+  push number (0 = conditioning), setpoint, phase, encoder, torque, coil current. Phases:
+  `condition`, `zero`, `ramp`, `settle`, `rest`, `wait`, `push`, and `coast` for the samples
+  behind the fit and the coasting mean;
 - `characterization_trace.png`: the whole run, torque, wheel speed and coil current against
-  time, with the phases shaded and each push's zero marked.
+  time, with the phases shaded, each push's zero marked, and its coasting mean as an orange
+  bar labelled with counts above the zero.
 
 An aborted run still writes the trace CSV and plot up to where it stopped.
 

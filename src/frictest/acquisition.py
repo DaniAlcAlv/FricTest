@@ -72,6 +72,14 @@ class SampleLog:
             self.read_sample()
             time.sleep(period_s)
 
+    def relabel(self, t_start: float, t_end: float, phase: str) -> None:
+        """Give this push's rows sampled from `t_start` to `t_end` (sensor clock) a new phase."""
+        if self._t0 is None or not (np.isfinite(t_start) and np.isfinite(t_end)):
+            return
+        a, b = t_start - self._t0, t_end - self._t0
+        self.rows = [(*r[:3], phase, *r[4:]) if r[1] == self.push and a <= r[0] <= b else r
+                     for r in self.rows]
+
     def frame(self):
         import pandas as pd
         return pd.DataFrame(self.rows, columns=list(self.COLUMNS))
@@ -362,6 +370,8 @@ class SpindownReading:
     direction: int = 0            # +1/-1, recorded so assumption A5 can be checked
     release_t_s: float = 0.0      # time from push detection to the speed peak (end of the push)
     trace: Trial | None = None    # the raw coast-down, kept so the fit can be re-checked later
+    fit_t_start: float = float("nan")   # first and last fitted sample, on the sensor's clock
+    fit_t_end: float = float("nan")
 
 
 def record_spindown(sensor: WheelSensor, cfg: Config,
@@ -428,6 +438,8 @@ def record_spindown(sensor: WheelSensor, cfg: Config,
             stop_index=stop,
             brake_current_raw=np.array([s.brake_current_raw for s in samples], dtype=np.int16),
         ),
+        fit_t_start=float(tf[0]),
+        fit_t_end=float(tf[-1]),
     )
 
 

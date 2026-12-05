@@ -211,6 +211,13 @@ def test_end_to_end_brake_off_and_braked(tmp_path):
     braked = trace[(trace["phase"] == "rest") & (trace["setpoint_raw"] == 12000)]
     assert braked["brake_current_raw"].mean() > 0
     assert all(p["zero_source"] == "rest" for p in out["pushes"])
+    # the fitted samples are marked "coast", and their mean is the coasting torque used
+    for p in out["pushes"]:
+        coast = trace[(trace["push"] == p["index"]) & (trace["phase"] == "coast")]
+        assert len(coast) >= 6
+        assert coast["torque_raw"].mean() - p["zero_raw"] == pytest.approx(p["delta_counts"],
+                                                                          abs=1.0)
+    assert json.loads((store.dir / "session.json").read_text())["label"] == "wheel 7"
     assert {c["name"] for c in out["health"]} >= {"Board identity", "Brake at rest"}
 
 
@@ -236,6 +243,12 @@ def test_an_encoder_dithering_on_an_edge_is_not_movement():
     assert cli._moved_ticks(dither) == 2                  # peak to peak, not 500 summed steps
     turned = [(0, 0, 0, "rest", e, 2048, 0) for e in range(0, 400, 4)]
     assert cli._moved_ticks(turned) == 396
+
+
+def test_the_label_names_the_session_folder(tmp_path):
+    from frictest.storage import CsvStore
+    assert CsvStore(tmp_path, tag="rig3 wheel/A").dir.name.endswith("_rig3-wheel-A")
+    assert "_" not in CsvStore(tmp_path / "x").dir.name.split("_", 1)[1]   # no tag: timestamp
 
 
 def test_brake_off_only_never_drives_the_brake(tmp_path):

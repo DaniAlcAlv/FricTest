@@ -145,10 +145,10 @@ class Config:
     wheel_volume_m3: float = 135228.18249e-9             # 135228.18249 mm^3
     # Mass moments of inertia about the CAD axes (kg*m^2). Lyy ~= Lzz, so X is the wheel's
     # symmetry (spin) axis and Lxx is the inertia the coast-down sees.
-    wheel_inertia_kg_m2: float = 1412.65 * 4.5359237e-7      # spin-axis J used by spin-down (1 lb·mm² = 4.5359237×10⁻⁷ kg·m²)
+    wheel_inertia_kg_m2: float = 1625 * 4.5359237e-7      # spin-axis J used by spin-down (1 lb·mm² = 4.5359237×10⁻⁷ kg·m²)
     # Second wheel for compare-wheels, same units. Default for --inertia-b; None means the flag
     # is required. The 1450 here is a placeholder: set it from the second wheel's CAD model.
-    wheel_b_inertia_kg_m2: float | None = 1620 * 4.5359237e-7
+    wheel_b_inertia_kg_m2: float | None = 1625 * 4.5359237e-7
     spindown_repeats: int = 2            # coast-downs averaged per setpoint
     spindown_min_r2: float = 0.98        # a coast-down that is not straight is not a clean decay
     # The brake-off baseline drifts during a sweep (finding F7), and a baseline at each end

@@ -1,6 +1,7 @@
 """Persistence. `Store` is the seam where a database backend can be added later."""
 import dataclasses
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -25,8 +26,11 @@ class Store(Protocol):
 class CsvStore:
     """One timestamped folder per session: session.json, config.json, trial_N.csv, results.csv, summary.csv."""
 
-    def __init__(self, root: str | Path):
-        self.dir = Path(root) / datetime.now().strftime("%Y%m%d_%H%M%S")
+    def __init__(self, root: str | Path, tag: str = ""):
+        """`tag` (e.g. a wheel label) is appended to the folder name, made safe for a path."""
+        name = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", tag).strip("-.")
+        self.dir = Path(root) / (f"{name}_{safe}" if safe else name)
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def save_session(self, meta: dict) -> None:

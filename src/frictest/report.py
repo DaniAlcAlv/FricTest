@@ -232,6 +232,8 @@ def plot_characterization(ch, save_to: Path | None = None, show: bool = True,
     ax_l.set(xlabel="brake setpoint", ylabel="total torque (mN*m)", title="Per setpoint")
     ax_l.set_ylim(bottom=0)
     ax_l.legend()
+    fig.suptitle(f"Characterization{f': {ch.label}' if ch.label else ''}"
+                 f"  -  {'PASS' if ch.valid else 'FAIL'}", fontsize=11)
     fig.tight_layout()
     if save_to:
         fig.savefig(save_to, dpi=120)
@@ -251,7 +253,8 @@ def plot_characterization_trace(trace, cfg: Config, ch=None, save_to: Path | Non
 
     `trace` is SampleLog.frame(). Shaded: zero-current dwell (grey), ramp and settle (orange),
     rest reading (blue), retake waits (red). With `ch`, each push's sensor zero is drawn over
-    its rest window, red where the stopped tail replaced the rest reading.
+    its rest window, red where the stopped tail replaced the rest reading. Each push's
+    coasting mean (the fitted samples, phase "coast") is drawn as an orange bar.
     """
     import numpy as np
     from .models import tick_delta
@@ -293,9 +296,26 @@ def plot_characterization_trace(trace, cfg: Config, ch=None, save_to: Path | Non
                     tail = p.zero_source == "tail"
                     ax_t.hlines(p.zero_raw, t[sel][0], t[sel][-1], lw=2.5, zorder=3,
                                 color="#C0392B" if tail else "#111111")
+        # Coasting mean: the torque averaged over the fitted samples (phase "coast"), the
+        # number the sensor route uses. Drawn from the log, so an aborted run shows it too.
+        coast_mean = {}
+        for n in sorted(set(trace["push"]) - {0}):
+            sel = ((trace["push"] == n) & (trace["phase"] == "coast")).to_numpy()
+            if sel.sum() >= 2:
+                m = float(np.nanmean(tq.to_numpy(float)[sel]))
+                coast_mean[n] = m
+                ax_t.hlines(m, t[sel][0], t[sel][-1], lw=2.5, color="#E67E22", zorder=4)
+        if ch is not None:
+            for p in ch.pushes:
+                if p.index in coast_mean and np.isfinite(p.delta_counts):
+                    sel = ((trace["push"] == p.index) & (trace["phase"] == "coast")).to_numpy()
+                    ax_t.annotate(f"{p.delta_counts:+.0f}", (t[sel][-1], coast_mean[p.index]),
+                                  xytext=(3, 0), textcoords="offset points", va="center",
+                                  fontsize=7, color="#A04000")
         ax_t.set_ylabel("torque (counts)")
         ax_t.set_title("Torque sensor  (black bar: zero used; red bar: tail zero replaced the "
-                       "rest reading)", fontsize=9, loc="left")
+                       "rest reading; orange bar: mean while coasting through the fit window, "
+                       "labelled with counts above the zero)", fontsize=9, loc="left")
     else:
         ax_t.text(0.5, 0.5, "no torque sensor", transform=ax_t.transAxes, ha="center")
 
