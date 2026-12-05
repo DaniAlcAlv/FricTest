@@ -34,6 +34,62 @@ def check_guard(raw, guard: tuple[float, float] | None) -> None:
             "Brake setpoint too high for this sensor -- see docs/calibration.md section 7.")
 
 
+class SampleLog:
+    """Sensor wrapper that keeps every sample read through it, tagged with push and phase.
+
+    Wrapping the sensor, instead of sampling from a thread, keeps one reader on the board: the
+    log is exactly what the procedure itself read. Anything that waits should read while it
+    waits (`dwell`) so the log has no gaps. Everything else passes straight to the sensor.
+    """
+    COLUMNS = ("t_s", "push", "setpoint_raw", "phase", "encoder", "torque_raw",
+               "brake_current_raw")
+
+    def __init__(self, sensor):
+        self._sensor = sensor
+        self.rows: list[tuple] = []
+        self.push, self.phase, self.setpoint = 0, "", 0
+        self._t0: float | None = None
+
+    def __getattr__(self, name):
+        return getattr(self._sensor, name)
+
+    def read_sample(self) -> Sample:
+        s = self._sensor.read_sample()
+        if self._t0 is None:
+            self._t0 = s.t
+        self.rows.append((s.t - self._t0, self.push, self.setpoint, self.phase, s.encoder,
+                          s.torque_raw, s.brake_current_raw))
+        return s
+
+    def set_brake(self, setpoint_raw: int, on_step=None) -> None:
+        self.setpoint = int(setpoint_raw)
+        self._sensor.set_brake(setpoint_raw, on_step=on_step)
+
+    def dwell(self, seconds: float, period_s: float) -> None:
+        """Wait `seconds`, reading at `period_s` so the wait is in the log."""
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < seconds:
+            self.read_sample()
+            time.sleep(period_s)
+
+    def frame(self):
+        import pandas as pd
+        return pd.DataFrame(self.rows, columns=list(self.COLUMNS))
+
+
+def stopped_tail(trial: Trial, skip_s: float) -> tuple[float, float]:
+    """Mean and SD of the torque with the wheel stopped, after its stop has rung out.
+
+    (NaN, NaN) without a sensor. If the tail is shorter than `skip_s`, all of it is used.
+    """
+    if trial.torque_raw is None or trial.stop_index >= len(trial.t):
+        return float("nan"), float("nan")
+    t, tq = trial.t[trial.stop_index:], trial.torque_raw[trial.stop_index:].astype(float)
+    late = t >= t[0] + skip_s
+    x = tq[late] if late.sum() >= 5 else tq
+    return float(x.mean()), float(x.std())
+
+
 def release_index(speed: np.ndarray) -> int:
     """Index of the speed peak: where the hand lets go and the free coast-down begins.
 

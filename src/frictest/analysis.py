@@ -67,6 +67,11 @@ class PushRecord:
     direction: int
     torque_rest_raw: float = NAN     # still wheel just before the push, same brake state
     torque_coast_raw: float = NAN    # mean while coasting through the fit band
+    torque_rest_sd_raw: float = NAN
+    rest_moved_ticks: int = 0        # peak-to-peak encoder ticks during the (last) rest reading
+    rest_tries: int = 1
+    torque_tail_raw: float = NAN     # stopped wheel at the end of the push: the fallback zero
+    torque_tail_sd_raw: float = NAN
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,10 @@ class PushTorque:
     r2: float
     current_mean_raw: float
     direction: int
-    delta_counts: float              # coasting minus rest reading (NaN without a sensor)
+    zero_raw: float                  # the sensor zero used: rest reading, or the tail if it disagreed
+    zero_source: str                 # "rest" or "tail"
+    rest_minus_tail_counts: float    # how far the two zeros disagreed (NaN without a tail)
+    delta_counts: float              # coasting minus the zero (NaN without a sensor)
     encoder_nm: float                # J * 2pi * |slope|: everything retarding the wheel
     sensor_nm: float                 # k * |delta|: what crosses the sensor
     encoder_brake_nm: float          # encoder_nm minus the brake-off value at t; NaN when off
@@ -155,13 +163,31 @@ def _over_time(t: np.ndarray, y: np.ndarray):
     return lambda ts: m
 
 
+def _zero(r: PushRecord, cfg: Config) -> tuple[float, str]:
+    """The sensor zero for one push: the rest reading, unless the stopped tail contradicts it.
+
+    The rest reading is quieter, but a wheel moving or held before the beep loads the sensor
+    through the brake and shifts it towards the coast level (12-04 runs, first push after each
+    level change). The tail, the wheel at rest after its own stop, is never touched by the
+    operator, so a rest reading taken on a moving wheel or one off the tail is replaced by it.
+    """
+    rest, tail = r.torque_rest_raw, r.torque_tail_raw
+    if not np.isfinite(tail):
+        return rest, "rest"
+    if (np.isfinite(rest) and r.rest_moved_ticks <= cfg.characterize_rest_max_move_ticks
+            and abs(rest - tail) <= cfg.characterize_zero_tol_raw):
+        return rest, "rest"
+    return tail, "tail"
+
+
 def characterize(records: list[PushRecord], inertia_kg_m2: float, k_nm_per_count: float,
                  cfg: Config, label: str = "",
                  expected_range_nm: tuple[float, float] | None = None) -> Characterization:
     """Every push in N*m by two routes, summarised per setpoint, with the checks that matter.
 
     - Encoder: tau = J * 2pi * |slope|, everything that retards the wheel.
-    - Sensor: tau = k * |coasting - rest|, with each push's own rest reading as its zero.
+    - Sensor: tau = k * |coasting - zero|, with each push's own rest reading as its zero, or
+      the stopped wheel after the push where the rest reading disagrees with it (see _zero).
 
     For a braked push both are also given brake-only, minus the brake-off value at that moment.
     Fails only on what makes the encoder numbers wrong: a decay that is not straight, pushes at
@@ -173,7 +199,8 @@ def characterize(records: list[PushRecord], inertia_kg_m2: float, k_nm_per_count
     scale = inertia_kg_m2 * 2 * np.pi
     t = np.array([r.t_s for r in records], dtype=float)
     enc = scale * np.abs(np.array([r.slope_rev_s2 for r in records], dtype=float))
-    delta = np.array([r.torque_coast_raw - r.torque_rest_raw for r in records], dtype=float)
+    zeros = [_zero(r, cfg) for r in records]
+    delta = np.array([r.torque_coast_raw - z for r, (z, _) in zip(records, zeros)], dtype=float)
     sen = k_nm_per_count * np.abs(delta)
     off = np.array([r.setpoint_raw == 0 for r in records])
     enc_off_at = _over_time(t[off], enc[off])
@@ -185,6 +212,8 @@ def characterize(records: list[PushRecord], inertia_kg_m2: float, k_nm_per_count
         pushes.append(PushTorque(
             index=i + 1, setpoint_raw=r.setpoint_raw, t_s=r.t_s, slope_rev_s2=r.slope_rev_s2,
             r2=r.r2, current_mean_raw=r.current_mean_raw, direction=r.direction,
+            zero_raw=float(zeros[i][0]), zero_source=zeros[i][1],
+            rest_minus_tail_counts=float(r.torque_rest_raw - r.torque_tail_raw),
             delta_counts=float(delta[i]), encoder_nm=float(enc[i]), sensor_nm=float(sen[i]),
             encoder_brake_nm=float(enc[i] - enc_off_at(t[i])) if braked else NAN,
             sensor_brake_nm=float(sen[i] - sen_off_at(t[i])) if braked else NAN))
@@ -242,6 +271,12 @@ def characterize(records: list[PushRecord], inertia_kg_m2: float, k_nm_per_count
         notes.append(f"brake-off friction {'rose' if trend > 0 else 'fell'} {abs(trend):.1f}% "
                      "across the sequence; if that repeats, the bearing is settling or warming, "
                      "or the brake leaves drag after high current (F9)")
+    tail_zero = [p for p in pushes if p.zero_source == "tail"]
+    if tail_zero:
+        off_by = ", ".join(f"{p.index} ({p.rest_minus_tail_counts:+.0f})" for p in tail_zero)
+        notes.append(f"sensor zero taken from the stopped wheel after the push for push(es) "
+                     f"{off_by} counts: the rest reading before it disagreed, so the wheel was "
+                     "moving or touched before the beep. Keep hands off until the beep")
     if len({d for d in directions if d}) > 1:
         notes.append("pushes went both ways; push the same way every time (assumption A5)")
     if not np.isfinite(delta).any():

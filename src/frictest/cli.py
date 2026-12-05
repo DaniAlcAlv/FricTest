@@ -12,8 +12,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import analysis, calibration, report, selftest
-from .acquisition import (AcquisitionError, check_guard, record_brake_window, record_coast,
-                          record_spindown, record_static, record_trial)
+from .acquisition import (AcquisitionError, SampleLog, check_guard, record_brake_window,
+                          record_coast, record_spindown, record_static, record_trial,
+                          stopped_tail)
+from .models import tick_delta
 from .calibration import BrakeCalPoint, TorqueCalPoint
 from .config import Config
 from .hardware import HarpTreadmill, SimulatedWheel
@@ -77,50 +79,114 @@ def characterize_order(n_off: int, setpoints, repeats: int) -> list[int]:
     return seq
 
 
-def record_characterization(cfg, sensor, seq, store=None, on_ready=None, guard=None,
-                            records=None) -> list:
-    """Record every push of `seq`, each with its own rest reading as the sensor's zero.
+def _moved_ticks(rows) -> int:
+    """How far the wheel went over logged rows: peak-to-peak encoder position, in ticks.
 
-    The rest reading is taken with the wheel still, in the push's own brake state, BEFORE the
-    beep, so no hand is on the wheel: with the brake on, a hand pressing on a held wheel would
-    load the sensor directly. Appends to `records` as it goes, so an abort keeps what was taken.
+    Peak-to-peak, not summed |steps|: an encoder resting on an edge dithers +-1 tick, and
+    summed over a 0.5 s reading that alone would look like movement.
+    """
+    if len(rows) < 2:
+        return 0
+    enc = np.array([r[4] for r in rows], dtype=np.uint32)
+    pos = np.r_[0, np.cumsum(tick_delta(enc[:-1], enc[1:]))]
+    return int(pos.max() - pos.min())
+
+
+def _wait_still(log: SampleLog, cfg, timeout_s: float = 30.0) -> None:
+    """Read until the wheel has not moved for stop_hold_s (or the timeout passes)."""
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < timeout_s:
+        n0 = len(log.rows)
+        log.dwell(cfg.stop_hold_s, cfg.sample_period_s)
+        if _moved_ticks(log.rows[n0:]) <= cfg.characterize_rest_max_move_ticks:
+            return
+
+
+def take_rest(log: SampleLog, cfg) -> tuple[float, float, int, int]:
+    """The still-wheel zero before a push: (mean, SD, encoder ticks moved, tries).
+
+    Retaken, after waiting for the wheel to settle, if the wheel turned during it: with the
+    brake on, a wheel pushed or held before the beep loads the sensor and drags the zero
+    towards the coast level. The last try is kept whatever it shows; the stopped tail after
+    the push still overrides it if the two disagree (analysis._zero).
+    """
+    if not log.has_torque:
+        return float("nan"), float("nan"), 0, 1
+    tries = cfg.characterize_rest_retakes + 1
+    for attempt in range(1, tries + 1):
+        log.phase = "rest"
+        n0 = len(log.rows)
+        tq = selftest._sample_torque(log, cfg, cfg.characterize_rest_s)
+        moved = _moved_ticks(log.rows[n0:])
+        if moved <= cfg.characterize_rest_max_move_ticks or attempt == tries:
+            return float(tq.mean()), float(tq.std()), moved, attempt
+        print(f"  The wheel moved {moved} ticks during the rest reading: keep hands off the "
+              "wheel until the beep. Retaking.")
+        log.phase = "wait"
+        _wait_still(log, cfg)
+    raise AssertionError("unreachable")
+
+
+def record_characterization(cfg, log: SampleLog, seq, on_ready=None, guard=None,
+                            records=None) -> list:
+    """Record every push of `seq` through `log`, which keeps every sample, start to end.
+
+    Each push gets two sensor zeros: the rest reading, taken with the wheel still in the
+    push's own brake state BEFORE the beep (no hand on the wheel), and the stopped tail at
+    the end of its own trace. Waits read the board too, so the log has no gaps. Appends to
+    `records` as it goes, so an abort keeps what was taken.
     """
     records = [] if records is None else records
     t0, current = time.perf_counter(), 0
     uses_brake = any(seq)            # a brake-off-only run never touches the brake
+    dt = cfg.sample_period_s
     try:
         for n, u in enumerate(seq, 1):
+            log.push = n
             if uses_brake and u != current:
-                sensor.set_brake(0)
-                time.sleep(cfg.brake_cooldown_s)          # zero-current dwell between levels
+                log.phase = "zero"
+                log.set_brake(0)
+                log.dwell(cfg.brake_cooldown_s, dt)        # zero-current dwell between levels
                 if u:
-                    sensor.set_brake(u, on_step=_ramp_guard(sensor, guard))
-                    time.sleep(cfg.brake_settle_s)
-                    _check_brake_drawing(sensor, cfg, u)
+                    log.phase = "ramp"
+                    log.set_brake(u, on_step=_ramp_step(log, guard))
+                    log.phase = "settle"
+                    log.dwell(cfg.brake_settle_s, dt)
+                    _check_brake_drawing(log, cfg, u)
                 current = u
-            rest = (float(selftest._sample_torque(sensor, cfg, cfg.characterize_rest_s).mean())
-                    if sensor.has_torque else float("nan"))
+            rest, rest_sd, moved, tries = take_rest(log, cfg)
             what = "brake off" if u == 0 else f"setpoint {u}"
             print(f"\nPush {n}/{len(seq)} ({what}): after the beep, give the wheel one push "
                   "and let go.")
+            log.phase = "push"
             report.beep()
             if on_ready:
                 on_ready()
-            r = record_spindown(sensor, cfg, guard=guard)
-            _check_interlock(sensor)
-            if store is not None and r.trace is not None:
-                store.save_trial(r.trace, f"push_{n:02d}_u{u}")
-            records.append(analysis.PushRecord(
+            r = record_spindown(log, cfg, guard=guard)
+            _check_interlock(log)
+            tail, tail_sd = (stopped_tail(r.trace, cfg.characterize_tail_skip_s)
+                             if r.trace is not None else (float("nan"), float("nan")))
+            rec = analysis.PushRecord(
                 setpoint_raw=u, t_s=time.perf_counter() - t0, slope_rev_s2=r.slope_rev_s2,
                 r2=r.r2, speed_mean_rev_s=r.speed_mean_rev_s, current_mean_raw=r.current_mean_raw,
-                direction=r.direction, torque_rest_raw=rest, torque_coast_raw=r.torque_mean_raw))
+                direction=r.direction, torque_rest_raw=rest, torque_coast_raw=r.torque_mean_raw,
+                torque_rest_sd_raw=rest_sd, rest_moved_ticks=moved, rest_tries=tries,
+                torque_tail_raw=tail, torque_tail_sd_raw=tail_sd)
+            records.append(rec)
             flag = "" if r.r2 >= cfg.characterize_min_r2 else "   <- not a straight decay"
-            dq = (f"   torque {r.torque_mean_raw - rest:+.1f} counts from rest"
-                  if sensor.has_torque else "")
+            dq = ""
+            if log.has_torque:
+                zero, src = analysis._zero(rec, cfg)
+                dq = f"   torque {r.torque_mean_raw - zero:+.1f} counts"
+                if src == "tail":
+                    dq += f" (TAIL zero: rest was off by {rest - tail:+.0f})"
+                elif np.isfinite(tail):
+                    dq += f" (rest zero; tail agrees {rest - tail:+.1f})"
             print(f"  slope {r.slope_rev_s2:+.4f} rev/s^2   R2 {r.r2:.4f}{dq}{flag}")
     finally:
+        log.phase = "end"
         if uses_brake:
-            sensor.set_brake(0)
+            log.set_brake(0)
     return records
 
 
@@ -161,19 +227,28 @@ def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -
     print(f"\n=== Pushes: {len(seq)} ({a.brake_off_pushes} brake-off"
           + (f"; {a.repeats} at each of {', '.join(map(str, setpoints))}" if setpoints else "")
           + ") ===")
+    # Every sample of the run, conditioning included, goes into one log (push 0 = conditioning).
+    log = SampleLog(sensor)
     if a.condition and setpoints:
+        log.phase = "condition"
         condition_brake(replace(cfg, brake_conditioning=True, brake_setpoints_raw=setpoints),
-                        sensor, on_ready=on_ready, guard=guard)
+                        log, on_ready=on_ready, guard=guard)
 
     records = []
+    trace_csv = store.dir / "characterization_trace.csv"
     try:
-        record_characterization(cfg, sensor, seq, store=store, on_ready=on_ready, guard=guard,
-                                records=records)
+        record_characterization(cfg, log, seq, on_ready=on_ready, guard=guard, records=records)
     except AcquisitionError as e:
         # Keep what was taken: the pushes so far, raw, with why the run stopped.
         save({"label": a.label, "valid": False, "health": health, "aborted": str(e),
               "records": [dataclasses.asdict(r) for r in records]})
+        log.frame().to_csv(trace_csv, index=False)
+        report.plot_characterization_trace(log.frame(), cfg, None,
+                                           save_to=store.dir / "characterization_trace.png",
+                                           show=False)
         raise
+    trace = log.frame()
+    trace.to_csv(trace_csv, index=False)
 
     expect = tuple(x / 1000 for x in a.expect_mnm) if a.expect_mnm else None
     ch = analysis.characterize(records, a.inertia, k, cfg, label=a.label,
@@ -185,7 +260,12 @@ def run_characterization(cfg, sensor, store, a, show_plot=True, on_ready=None) -
     import pandas as pd
     pd.DataFrame([dataclasses.asdict(p) for p in ch.pushes]).to_csv(
         store.dir / "characterization_pushes.csv", index=False)
-    report.plot_characterization(ch, save_to=store.dir / "characterization.png", show=show_plot)
+    # Left open when shown, so the trace plot's show() brings up both windows at once.
+    report.plot_characterization(ch, save_to=store.dir / "characterization.png", show=False,
+                                 keep_open=show_plot)
+    report.plot_characterization_trace(trace, cfg, ch,
+                                       save_to=store.dir / "characterization_trace.png",
+                                       show=show_plot)
     print(f"\nData saved to {store.dir}")
     return ok
 
@@ -372,6 +452,15 @@ def run_brake_calibration(cfg, sensor, store, torque_cal, on_ready=None, show_pl
                             "Brake calibration", save_to=store.dir / "brake_calibration.png",
                             show=show_plot)
     return cal
+
+
+def _ramp_step(sensor, guard):
+    """on_step that always reads (so a logged ramp has samples), and guards if asked."""
+    def step():
+        s = sensor.read_sample()
+        if guard is not None and sensor.has_torque:
+            check_guard(s.torque_raw, guard)
+    return step
 
 
 def _ramp_guard(sensor, guard):

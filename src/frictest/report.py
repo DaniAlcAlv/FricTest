@@ -209,7 +209,8 @@ def print_characterization(ch, mass_k: float | None = None) -> bool:
     return ch.valid
 
 
-def plot_characterization(ch, save_to: Path | None = None, show: bool = True) -> None:
+def plot_characterization(ch, save_to: Path | None = None, show: bool = True,
+                          keep_open: bool = False) -> None:
     """Per-push torque by both routes, and the per-setpoint means against setpoint."""
     fig, (ax_p, ax_l) = plt.subplots(1, 2, figsize=(11, 4))
     idx = [p.index for p in ch.pushes]
@@ -231,6 +232,93 @@ def plot_characterization(ch, save_to: Path | None = None, show: bool = True) ->
     ax_l.set(xlabel="brake setpoint", ylabel="total torque (mN*m)", title="Per setpoint")
     ax_l.set_ylim(bottom=0)
     ax_l.legend()
+    fig.tight_layout()
+    if save_to:
+        fig.savefig(save_to, dpi=120)
+    if show:
+        plt.show()
+    if not keep_open:
+        plt.close(fig)
+
+
+_PHASE_SHADE = {"zero": "#E8E8E8", "ramp": "#F6DDC8", "settle": "#F6DDC8", "rest": "#D6E6F5",
+                "wait": "#F5D0D0"}
+
+
+def plot_characterization_trace(trace, cfg: Config, ch=None, save_to: Path | None = None,
+                                show: bool = True) -> None:
+    """The whole run, start to end: torque, wheel speed and brake current against time.
+
+    `trace` is SampleLog.frame(). Shaded: zero-current dwell (grey), ramp and settle (orange),
+    rest reading (blue), retake waits (red). With `ch`, each push's sensor zero is drawn over
+    its rest window, red where the stopped tail replaced the rest reading.
+    """
+    import numpy as np
+    from .models import tick_delta
+
+    t = trace["t_s"].to_numpy(float)
+    if len(t) < 2:
+        return
+    fig, (ax_t, ax_v, ax_b) = plt.subplots(3, 1, figsize=(13, 8), sharex=True,
+                                           gridspec_kw={"height_ratios": [3, 2, 1.4]})
+
+    # Phase spans: contiguous runs of the same (push, phase).
+    key = trace["push"].astype(str) + "|" + trace["phase"].astype(str)
+    edges = np.flatnonzero(key.to_numpy()[1:] != key.to_numpy()[:-1]) + 1
+    starts, ends = np.r_[0, edges], np.r_[edges, len(t)]
+    for s, e in zip(starts, ends):
+        colour = _PHASE_SHADE.get(trace["phase"].iat[s])
+        if colour:
+            for ax in (ax_t, ax_v, ax_b):
+                ax.axvspan(t[s], t[min(e, len(t) - 1)], color=colour, lw=0, zorder=0)
+
+    # Push labels: number and setpoint, at the start of each push's coast.
+    for n in sorted(set(trace["push"]) - {0}):
+        sel = (trace["push"] == n) & (trace["phase"] == "push")
+        if sel.any():
+            t0 = t[sel.to_numpy()][0]
+            u = int(trace.loc[sel, "setpoint_raw"].iat[0])
+            for ax in (ax_t, ax_v, ax_b):
+                ax.axvline(t0, color="#999999", lw=0.6, zorder=1)
+            ax_t.annotate(f"{n}\n{'off' if u == 0 else u}", (t0, 1), xycoords=("data", "axes fraction"),
+                          xytext=(3, -3), textcoords="offset points", va="top", fontsize=7)
+
+    tq = trace["torque_raw"]
+    if tq.notna().any():
+        ax_t.plot(t, tq.to_numpy(float), lw=0.6, color="#2C64A3", zorder=2)
+        if ch is not None:
+            for p in ch.pushes:
+                sel = ((trace["push"] == p.index) & (trace["phase"] == "rest")).to_numpy()
+                if sel.any() and np.isfinite(p.zero_raw):
+                    tail = p.zero_source == "tail"
+                    ax_t.hlines(p.zero_raw, t[sel][0], t[sel][-1], lw=2.5, zorder=3,
+                                color="#C0392B" if tail else "#111111")
+        ax_t.set_ylabel("torque (counts)")
+        ax_t.set_title("Torque sensor  (black bar: zero used; red bar: tail zero replaced the "
+                       "rest reading)", fontsize=9, loc="left")
+    else:
+        ax_t.text(0.5, 0.5, "no torque sensor", transform=ax_t.transAxes, ha="center")
+
+    enc = trace["encoder"].to_numpy(np.uint32)
+    pos = np.r_[0, np.cumsum(tick_delta(enc[:-1], enc[1:]))] / cfg.ticks_per_rev
+    lo = np.searchsorted(t, t - cfg.smooth_window_s)
+    dt = t - t[lo]
+    speed = np.abs(pos - pos[lo]) / np.where(dt > 0, dt, np.inf)
+    ax_v.plot(t, speed, lw=0.8, color="#2E7D4F", zorder=2)
+    band = cfg.spindown_speed_window_rev_s
+    ax_v.axhspan(max(band[0], cfg.brake_min_speed_rev_s), band[1], color="#2E7D4F", alpha=0.08,
+                 lw=0, zorder=1)
+    ax_v.set_ylabel("wheel speed\n(rev/s, encoder)")
+    ax_v.set_ylim(bottom=0)
+    ax_v.set_title("Wheel speed from the encoder  (green band: fit window)", fontsize=9, loc="left")
+
+    ax_b.plot(t, trace["brake_current_raw"].to_numpy(float), lw=0.8, color="#C4581A", zorder=2)
+    ax_b.set_ylabel("coil current\n(counts)")
+    ax_b.set_xlabel("time since start (s)")
+    ax_b.set_title("Brake coil current (measured)", fontsize=9, loc="left")
+    fig.suptitle(f"Characterization, whole run{f': {ch.label}' if ch is not None and ch.label else ''}"
+                 + (f"  -  {'PASS' if ch.valid else 'FAIL'}" if ch is not None else "  -  aborted"),
+                 fontsize=11)
     fig.tight_layout()
     if save_to:
         fig.savefig(save_to, dpi=120)

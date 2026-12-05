@@ -98,6 +98,12 @@ low (F9).
 
 - **The sensor's zero is each push's own rest reading:** `characterize_rest_s` with the wheel
   still, in that push's brake state, taken before the beep so no hand is on the wheel.
+  - If the wheel moves more than `characterize_rest_max_move_ticks` (peak to peak) during it,
+    the reading is retaken after the wheel settles, up to `characterize_rest_retakes` times.
+  - **Fallback: the stopped tail.** Each push also gives a second zero: the still wheel at the end
+    of its own trace, once its stop has rung out (`characterize_tail_skip_s`). If the rest
+    reading was on a moving wheel, or is more than `characterize_zero_tol_raw` counts from the
+    tail, the tail is used. The run says so, per push and in the notes.
 - **Nominal `k` is 10 in·oz at 1.36 mV/V**, the average of RTS-10 certificates, through a gain
   chain of 256 (`torque_rated_output_mv_per_v`, `torque_chain_gain`). One sensor can differ from
   the average by about 5 %. A mass calibration, if the rig has a valid one, is printed alongside
@@ -126,7 +132,13 @@ a type. Without it, PASS means the measurement is sound, not that the wheel is l
 - `characterization.json`: the levels, every push and the verdict;
 - `characterization_pushes.csv`: one row per push;
 - `characterization.png`: torque per push and per setpoint;
-- `push_NN_u<setpoint>.csv`: the raw traces.
+- `characterization_trace.csv`: every sample of the run, start to end, one file. Columns: time,
+  push number (0 = conditioning), setpoint, phase (`condition`, `zero`, `ramp`, `settle`, `rest`, `wait`, `push`), encoder,
+  torque, coil current;
+- `characterization_trace.png`: the whole run, torque, wheel speed and coil current against
+  time, with the phases shaded and each push's zero marked.
+
+An aborted run still writes the trace CSV and plot up to where it stopped.
 
 If the run is stopped, `characterization.json` keeps the pushes taken so far.
 

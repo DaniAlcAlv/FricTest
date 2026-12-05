@@ -72,6 +72,42 @@ def test_the_sensor_zero_is_each_pushs_own_rest_reading():
     assert [p.sensor_nm for p in a.pushes] == pytest.approx([p.sensor_nm for p in b.pushes])
 
 
+def _with_tail(recs, off_by=None, moved=None):
+    """Give every push a stopped tail equal to its rest reading; disturb push index 6 (#7)."""
+    out = []
+    for i, r in enumerate(recs):
+        rest = r.torque_rest_raw
+        if i == 6 and off_by is not None:
+            rest = r.torque_coast_raw + off_by      # rest dragged towards the coast level
+        out.append(PushRecord(**{**r.__dict__, "torque_rest_raw": rest,
+                                 "torque_tail_raw": r.torque_rest_raw,
+                                 "rest_moved_ticks": moved if (i == 6 and moved) else 0}))
+    return out
+
+
+def test_a_disturbed_rest_reading_falls_back_to_the_tail():
+    # 12-04 run, push 7: the rest reading sat 15 counts from the coast level
+    good = characterize(_with_tail(_sequence()), J, K, Config())
+    bad = characterize(_with_tail(_sequence(), off_by=15.0), J, K, Config())
+    assert all(p.zero_source == "rest" for p in good.pushes)
+    p7 = bad.pushes[6]
+    assert p7.zero_source == "tail" and p7.zero_raw == pytest.approx(_sequence()[6].torque_rest_raw)
+    assert [p.sensor_nm for p in bad.pushes] == pytest.approx([p.sensor_nm for p in good.pushes])
+    assert any("stopped wheel after the push" in n and "7 (" in n for n in bad.notes)
+    assert bad.valid                       # the sensor never fails the verdict
+
+
+def test_a_rest_reading_on_a_moving_wheel_is_not_trusted():
+    recs = _with_tail(_sequence(), moved=40)
+    assert characterize(recs, J, K, Config()).pushes[6].zero_source == "tail"
+
+
+def test_small_disagreements_keep_the_rest_reading():
+    recs = _with_tail(_sequence())
+    recs[6] = PushRecord(**{**recs[6].__dict__, "torque_tail_raw": recs[6].torque_rest_raw + 4})
+    assert characterize(recs, J, K, Config()).pushes[6].zero_source == "rest"
+
+
 def test_without_a_sensor_the_encoder_still_gives_everything():
     recs = [PushRecord(**{**r.__dict__, "torque_rest_raw": math.nan,
                           "torque_coast_raw": math.nan}) for r in _sequence()]
@@ -164,8 +200,42 @@ def test_end_to_end_brake_off_and_braked(tmp_path):
     assert by[0]["sensor_over_encoder"] == pytest.approx(1.0, abs=0.1)
     assert (store.dir / "characterization_pushes.csv").exists()
     assert (store.dir / "characterization.png").exists()
-    assert len(list(store.dir.glob("push_*_u*.csv"))) == 8
+    assert (store.dir / "characterization_trace.png").exists()
+    assert not list(store.dir.glob("push_*_u*.csv"))      # one trace file, not one per push
+    import pandas as pd
+    trace = pd.read_csv(store.dir / "characterization_trace.csv")
+    assert set(trace["push"]) == set(range(1, 9))
+    assert {"zero", "settle", "rest", "push"} <= set(trace["phase"])   # sim here: no ramp
+    assert trace["t_s"].is_monotonic_increasing
+    # the brake current in the log follows the setpoint
+    braked = trace[(trace["phase"] == "rest") & (trace["setpoint_raw"] == 12000)]
+    assert braked["brake_current_raw"].mean() > 0
+    assert all(p["zero_source"] == "rest" for p in out["pushes"])
     assert {c["name"] for c in out["health"]} >= {"Board identity", "Brake at rest"}
+
+
+def test_a_push_during_the_rest_reading_is_retaken():
+    from frictest import cli
+    from frictest.acquisition import SampleLog
+    from frictest.hardware import SimulatedWheel
+
+    cfg = Config(stop_hold_s=0.2, characterize_rest_s=0.3)
+    wheel = SimulatedWheel(coulomb=COULOMB, viscous=0.0, push_speed=1.0, inertia_kg_m2=J,
+                           torque_noise_counts=1.0, torque_k_nm_per_count=K)
+    with wheel:
+        log = SampleLog(wheel)
+        threading.Timer(0.05, wheel.push).start()        # pushed before the beep
+        _, _, moved, tries = cli.take_rest(log, cfg)
+    assert tries >= 2 and moved <= cfg.characterize_rest_max_move_ticks
+    assert "wait" in {row[3] for row in log.rows}
+
+
+def test_an_encoder_dithering_on_an_edge_is_not_movement():
+    from frictest import cli
+    dither = [(0, 0, 0, "rest", e, 2048, 0) for e in [5, 6] * 250 + [4]]
+    assert cli._moved_ticks(dither) == 2                  # peak to peak, not 500 summed steps
+    turned = [(0, 0, 0, "rest", e, 2048, 0) for e in range(0, 400, 4)]
+    assert cli._moved_ticks(turned) == 396
 
 
 def test_brake_off_only_never_drives_the_brake(tmp_path):

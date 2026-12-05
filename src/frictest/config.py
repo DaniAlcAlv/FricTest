@@ -182,6 +182,16 @@ class Config:
     characterize_setpoints_raw: tuple[int, ...] = (6000, 12000)   # () = brake-off only
     characterize_repeats: int = 3            # pushes per braked setpoint
     characterize_rest_s: float = 0.5         # still-wheel reading before each push: its zero
+    # The rest reading is retaken if the wheel turns during it (a push before the beep): with the
+    # brake on, a moving or held wheel loads the sensor and the zero lands near the coast level.
+    characterize_rest_max_move_ticks: int = 2
+    characterize_rest_retakes: int = 3
+    # Second zero: the stopped wheel at the end of each push's own trace, after its stop has rung
+    # out (braked stops ring at ~70 counts SD for ~0.2 s). Where it and the rest reading differ by
+    # more than the tolerance, the tail is used (12-04 runs: good pushes agree within 4 counts; a
+    # disturbed rest was off by 46-281).
+    characterize_tail_skip_s: float = 0.2
+    characterize_zero_tol_raw: float = 10.0
     characterize_min_r2: float = 0.98        # every decay straight = constant (Coulomb) friction
     characterize_max_cv_pct: float = 5.0     # brake-off scatter; a good wheel shows ~3%
     # Brake-only torque scatter per setpoint. The brake repeats less well than the bearing: ~3%
